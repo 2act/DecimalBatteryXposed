@@ -253,7 +253,7 @@ public final class MainActivity extends Activity {
         root.addView(buildSettingsCard(), matchWrapWithBottom(14));
         root.addView(buildActionsCard(), matchWrapWithBottom(14));
 
-        TextView footer = text("v3.1.0 · 作用域 com.android.systemui",
+        TextView footer = text("v3.1.1 · 作用域 com.android.systemui",
                 12, secondaryTextColor, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
         footer.setPadding(0, dp(8), 0, dp(10));

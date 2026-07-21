@@ -57,7 +57,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  */
 public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static final String TAG = "DecimalBattery";
-    private static final String VERSION = "3.1.0";
+    private static final String VERSION = "3.1.1";
     private static final String LOG_PREFIX = "[DBX " + VERSION + "] ";
     private static final String SYSTEM_UI = "com.android.systemui";
 

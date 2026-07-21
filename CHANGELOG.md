@@ -1,6 +1,12 @@
 # Changelog
 
-## 3.1.0
+## 3.1.1
+
+- 修复 GitHub Actions 中 `de.robv.android.xposed` 全部类缺失导致的 Java 编译失败。
+- 移除错误的第三方 AAR 依赖，改用仓库内 `compileOnly` Xposed API 82 声明 JAR。
+- 增加 CI 检查，确保 Xposed API 类不会被打包进 APK。
+
+## 3.1.1
 
 - 修复 HyperOS `PhoneWindow.getInsetsController()` 启动空指针。
 - 为状态栏、显示挖孔和导航栏加入 Insets 安全区。

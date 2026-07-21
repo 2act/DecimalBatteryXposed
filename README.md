@@ -2,7 +2,7 @@
 
 面向小米 17 / HyperOS 的轻量 LSPosed 状态栏小数电量模块。
 
-## v3.1.0 修复内容
+## v3.1.1 修复内容
 
 - 修复 HyperOS 上启动时 `PhoneWindow.getInsetsController()` 空指针崩溃。
 - 使用系统栏 Insets 安全区，标题和内容不再顶到状态栏、挖孔或灵动岛区域。
@@ -16,7 +16,7 @@
 
 ## LSPosed 作用域
 
-v3.1.0 推荐同时勾选用户 0 的两个作用域：
+v3.1.1 推荐同时勾选用户 0 的两个作用域：
 
 ```text
 小数电量
@@ -33,7 +33,7 @@ com.android.systemui
 
 ## 使用步骤
 
-1. 安装 Actions 生成的 `DecimalBattery-v3.1.0-debug.apk`。
+1. 安装 Actions 生成的 `DecimalBattery-v3.1.1-debug.apk`。
 2. 在 LSPosed 中启用模块并勾选上述两个作用域。
 3. 强制停止并重新打开“小数电量”应用，使应用进程自检生效。
 4. 在应用中点击“重启系统界面”。
@@ -87,3 +87,7 @@ Gradle 8.9 下载依次尝试：
 ## License
 
 MIT
+
+## Xposed 编译依赖
+
+项目在 `app/libs/xposed-api-82-stubs.jar` 中内置了仅用于编译的 Xposed API 声明，并通过 `compileOnly` 引用。该 JAR 不会进入 APK；GitHub Actions 会在构建后检查 APK，若发现 `de/robv/android/xposed` 被打包则立即失败。这样构建不再依赖已失效或内容不正确的第三方 Xposed AAR。
