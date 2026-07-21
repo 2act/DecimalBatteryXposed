@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -98,6 +99,10 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        if (ModuleConfig.MODULE_PACKAGE.equals(lpparam.packageName)) {
+            hookSelfActivation(lpparam.classLoader);
+            return;
+        }
         if (!SYSTEM_UI.equals(lpparam.packageName)) return;
         if (lpparam.processName != null && !SYSTEM_UI.equals(lpparam.processName)) return;
         if (!INSTALLED.compareAndSet(false, true)) return;
@@ -154,6 +159,19 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static void hookSelfActivation(ClassLoader loader) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    ModuleConfig.MODULE_PACKAGE + ".MainActivity",
+                    loader,
+                    "isModuleActive",
+                    XC_MethodReplacement.returnConstant(true));
+            Log.i(TAG, LOG_PREFIX + "manager activation check hooked");
+        } catch (Throwable t) {
+            Log.e(TAG, LOG_PREFIX + "manager activation check failed: " + compactThrowable(t));
+        }
+    }
+
     private static ModuleConfig.RuntimeConfig readRuntimeConfig(XSharedPreferences p) {
         if (p == null) return ModuleConfig.RuntimeConfig.defaults();
         try {
@@ -180,11 +198,16 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                 // Xiaomi / MIUI / HyperOS variants.
                 "com.android.systemui.MiuiBatteryMeterView",
                 "com.android.systemui.battery.MiuiBatteryMeterView",
+                "com.android.systemui.statusbar.phone.MiuiBatteryMeterView",
                 "com.android.systemui.statusbar.views.MiuiBatteryMeterView",
+                "com.miui.systemui.MiuiBatteryMeterView",
+                "com.miui.systemui.battery.MiuiBatteryMeterView",
+                "com.miui.systemui.statusbar.phone.MiuiBatteryMeterView",
                 "com.miui.systemui.statusbar.views.MiuiBatteryMeterView",
                 // AOSP variants.
                 "com.android.systemui.battery.BatteryMeterView",
                 "com.android.systemui.statusbar.policy.BatteryMeterView",
+                "com.android.systemui.statusbar.phone.BatteryMeterView",
                 "com.android.systemui.BatteryMeterView"
         };
 
@@ -222,7 +245,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
         int installedCount = 0;
         for (Class<?> clazz = startClass;
-             clazz != null && clazz.getName().startsWith("com.android.systemui");
+             clazz != null && isHookableSystemUiClass(clazz);
              clazz = clazz.getSuperclass()) {
             for (String methodName : methodNames) {
                 String key = clazz.getName() + "#" + methodName;
@@ -240,6 +263,12 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             }
         }
         return installedCount;
+    }
+
+    private static boolean isHookableSystemUiClass(Class<?> clazz) {
+        String name = clazz.getName();
+        return name.startsWith("com.android.systemui")
+                || name.startsWith("com.miui.systemui");
     }
 
     private static final XC_MethodHook SAFE_DIRECT_CALLBACK = new XC_MethodHook() {
