@@ -27,7 +27,7 @@ done
 grep -qx 'io.github.hypnos.decimalbattery.DecimalBatteryHook' app/src/main/assets/xposed_init
 grep -qx 'com.android.systemui' app/src/main/assets/xposed_scope
 grep -q 'xposedsharedprefs' app/src/main/AndroidManifest.xml
-grep -q 'versionName = "3.2.0"' app/build.gradle.kts
+grep -q 'versionName = "3.3.0"' app/build.gradle.kts
 grep -q 'compileOnly(files("libs/xposed-api-82-stubs.jar"))' app/build.gradle.kts
 grep -q 'com.android.systemui.statusbar.views.MiuiBatteryMeterView' app/src/main/java/io/github/hypnos/decimalbattery/DecimalBatteryHook.java
 grep -q 'updateAll\$1' app/src/main/java/io/github/hypnos/decimalbattery/DecimalBatteryHook.java

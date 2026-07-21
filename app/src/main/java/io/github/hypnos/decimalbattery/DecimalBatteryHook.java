@@ -7,6 +7,7 @@ import android.content.IntentFilter;
 import android.net.Uri;
 import android.os.Bundle;
 import android.graphics.Typeface;
+import android.graphics.Color;
 import android.os.BatteryManager;
 import android.os.SystemClock;
 import android.text.Editable;
@@ -14,6 +15,8 @@ import android.text.TextWatcher;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.View;
+import android.view.Gravity;
+import android.view.ViewGroup;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
@@ -56,7 +59,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  */
 public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static final String TAG = "DecimalBattery";
-    private static final String VERSION = "3.2.0";
+    private static final String VERSION = "3.3.0";
     private static final String LOG_PREFIX = "[DBX " + VERSION + "] ";
     private static final String SYSTEM_UI = "com.android.systemui";
 
@@ -67,6 +70,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static final String EXTRA_TARGET_REGISTERED = TAG + ".targetRegistered";
     private static final String EXTRA_SEPARATE_PERCENT_MARK = TAG + ".separatePercentMark";
     private static final String EXTRA_TARGET_INDEX = TAG + ".targetIndex";
+    private static final String EXTRA_SYNTHETIC_PERCENT_VIEW = TAG + ".syntheticPercentView";
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
     private static final AtomicBoolean RUNTIME_DISABLED = new AtomicBoolean(false);
@@ -482,6 +486,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     private static void updateBatteryMeterObject(Object batteryMeterView, String source) {
         if (batteryMeterView == null) return;
+        ensureSyntheticPercentTarget(batteryMeterView, source);
         List<TextView> percentViews = findPercentTextViews(batteryMeterView);
         for (TextView percentView : percentViews) {
             if (percentView == null) continue;
@@ -489,6 +494,54 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             updateRegisteredTarget(percentView, batteryMeterView);
         }
     }
+
+    private static void ensureSyntheticPercentTarget(Object owner, String source) {
+        if (!(owner instanceof ViewGroup)) return;
+        ViewGroup group = (ViewGroup) owner;
+        Object existing = XposedHelpers.getAdditionalInstanceField(group, EXTRA_SYNTHETIC_PERCENT_VIEW);
+        if (existing instanceof TextView) {
+            updateRegisteredTarget((TextView) existing, owner);
+            return;
+        }
+        Context context = group.getContext();
+        if (context == null) return;
+        try {
+            TextView synthetic = new TextView(context);
+            synthetic.setTextColor(inferTextColor(group));
+            synthetic.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            synthetic.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+            synthetic.setGravity(Gravity.CENTER);
+            synthetic.setIncludeFontPadding(false);
+            synthetic.setSingleLine(true);
+            synthetic.setMinWidth(0);
+            synthetic.setMinimumWidth(0);
+            synthetic.setPadding(0, 0, 0, 0);
+            group.addView(synthetic, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            XposedHelpers.setAdditionalInstanceField(group, EXTRA_SYNTHETIC_PERCENT_VIEW, synthetic);
+            registerTarget(synthetic, owner, "synthetic-overlay:" + source);
+            synthetic.bringToFront();
+            updateRegisteredTarget(synthetic, owner);
+        } catch (Throwable t) {
+            recordFailure("Synthetic percent target", t);
+        }
+    }
+
+    private static int inferTextColor(ViewGroup group) {
+        try {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                if (child instanceof TextView) {
+                    return ((TextView) child).getCurrentTextColor();
+                }
+            }
+        } catch (Throwable ignored) {
+            // Fallback below.
+        }
+        return Color.WHITE;
+    }
+
 
     private static void registerTarget(TextView view, Object owner, String source) {
         if (view == null) return;

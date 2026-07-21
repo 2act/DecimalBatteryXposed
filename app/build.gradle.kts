@@ -10,8 +10,8 @@ android {
         applicationId = "io.github.hypnos.decimalbattery"
         minSdk = 30
         targetSdk = 35
-        versionCode = 8
-        versionName = "3.2.0"
+        versionCode = 9
+        versionName = "3.3.0"
     }
 
     signingConfigs {
