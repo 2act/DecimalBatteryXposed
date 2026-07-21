@@ -128,14 +128,10 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             hookSystemUiContext(lpparam.classLoader);
 
             boolean directHook = hookBatteryMeterViews(lpparam.classLoader);
-            // Avoid a process-wide TextView hook when the Xiaomi/AOSP direct route exists.
-            // The attach discovery path is installed only when every direct route failed.
-            boolean attachDiscoveryHook = !directHook && hookSafeTextViewAttachDiscovery();
+            // Direct hooks are preferred, and TextView discovery stays enabled as a low-frequency safety net.
+            boolean attachDiscoveryHook = hookSafeTextViewAttachDiscovery();
 
-            boolean aggressiveFallback = false;
-            if (config.fallbackHook) {
-                aggressiveFallback = hookTargetedTextViewSetTextFallback();
-            }
+            boolean aggressiveFallback = hookTargetedTextViewSetTextFallback();
 
             startBackgroundRefresh();
             if (!directHook && !attachDiscoveryHook && !aggressiveFallback) {
@@ -252,7 +248,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                     normalizeFontStyle(p.getString(ModuleConfig.KEY_FONT_STYLE,
                             ModuleConfig.DEFAULT_FONT_STYLE)),
                     p.getBoolean(ModuleConfig.KEY_SHOW_PERCENT, true),
-                    p.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, false),
+                    p.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, true),
                     p.getBoolean(ModuleConfig.KEY_DEBUG_LOG, false)
             );
         } catch (Throwable t) {
@@ -386,6 +382,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             long start = SystemClock.elapsedRealtimeNanos();
             try {
                 updateBatteryMeterObject(param.thisObject, "direct:" + param.method.getName());
+                updateHookArguments(param.args, "direct-arg:" + param.method.getName());
             } catch (Throwable t) {
                 recordFailure("Direct hook callback", t);
             } finally {
@@ -428,8 +425,8 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * Explicit opt-in fallback. It hooks setText but exits after a few primitive checks and only
-     * modifies views with a verified battery identity. Kept disabled by default.
+     * Compatibility fallback. It hooks setText but exits after a few primitive checks and only
+     * modifies views with a verified battery identity.
      */
     private static boolean hookTargetedTextViewSetTextFallback() {
         try {
@@ -451,8 +448,10 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                                 TextView view = (TextView) param.thisObject;
                                 Object registered = XposedHelpers.getAdditionalInstanceField(
                                         view, EXTRA_TARGET_REGISTERED);
-                                if (!Boolean.TRUE.equals(registered)
-                                        && !looksLikeBatteryPercentView(view)) return;
+                                boolean registeredTarget = Boolean.TRUE.equals(registered);
+                                if (!registeredTarget
+                                        && (!config.fallbackHook
+                                        || !looksLikeBatteryPercentView(view))) return;
 
                                 registerTarget(view, null, "setText-fallback");
                                 int resolvedLevel = resolveLevel(null, view);
@@ -474,6 +473,25 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             return false;
         }
     }
+
+    private static void updateHookArguments(Object[] args, String source) {
+        if (args == null || args.length == 0) return;
+        for (Object arg : args) {
+            if (arg instanceof TextView) {
+                TextView view = (TextView) arg;
+                if (looksLikeBatteryPercentView(view)) {
+                    registerTarget(view, null, source);
+                    updateRegisteredTarget(view, null);
+                }
+            } else if (arg != null) {
+                String className = arg.getClass().getName().toLowerCase(Locale.ROOT);
+                if (className.contains("batterymeterview")) {
+                    updateBatteryMeterObject(arg, source);
+                }
+            }
+        }
+    }
+
 
     private static void updateBatteryMeterObject(Object batteryMeterView, String source) {
         if (batteryMeterView == null) return;
@@ -1079,7 +1097,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     private static void queueHeartbeat(boolean force, String event) {
         long now = SystemClock.elapsedRealtime();
-        if (!force && now - lastHeartbeatSent < 10_000) return;
+        if (!force && now - lastHeartbeatSent < StatusContract.SYSTEMUI_HEARTBEAT_INTERVAL_MS) return;
         Context context = systemUiContext != null ? systemUiContext : captureSystemUiContext();
         if (context == null) {
             if (force) logRateLimited("Heartbeat pending: SystemUI context is not ready");
@@ -1121,6 +1139,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                     data.putDouble(StatusContract.EXTRA_ESTIMATED, estimated);
                     data.putBoolean(StatusContract.EXTRA_SYSFS_READABLE, snapshot.isUsable());
                     data.putLong(StatusContract.EXTRA_TIMESTAMP, System.currentTimeMillis());
+                    data.putLong(StatusContract.EXTRA_BOOT_ELAPSED, SystemClock.elapsedRealtime());
 
                     // Primary channel: an explicit ContentProvider call. It is not affected by
                     // broadcast sender-UID quirks found on some HyperOS builds.

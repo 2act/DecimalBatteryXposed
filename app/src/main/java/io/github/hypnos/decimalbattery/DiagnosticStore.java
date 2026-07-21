@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
+import android.os.SystemClock;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -36,6 +37,8 @@ public final class DiagnosticStore {
 
         SharedPreferences.Editor editor = p.edit()
                 .putLong(StatusContract.EXTRA_TIMESTAMP, timestamp)
+                .putLong(StatusContract.EXTRA_BOOT_ELAPSED,
+                        intent.getLongExtra(StatusContract.EXTRA_BOOT_ELAPSED, 0L))
                 .putInt(StatusContract.EXTRA_STAGE, stage)
                 .putString(StatusContract.EXTRA_VERSION,
                         clean(intent.getStringExtra(StatusContract.EXTRA_VERSION)))
@@ -102,6 +105,7 @@ public final class DiagnosticStore {
         try {
             return new Snapshot(
                     p.getLong(StatusContract.EXTRA_TIMESTAMP, 0L),
+                    p.getLong(StatusContract.EXTRA_BOOT_ELAPSED, 0L),
                     p.getInt(StatusContract.EXTRA_STAGE, StatusContract.STAGE_NONE),
                     p.getString(StatusContract.EXTRA_VERSION, ""),
                     p.getString(StatusContract.EXTRA_HOOK_CLASS, ""),
@@ -122,7 +126,7 @@ public final class DiagnosticStore {
         } catch (Throwable corruptState) {
             // v3.0.0 must never crash because an older diagnostic key had another type.
             try { p.edit().clear().commit(); } catch (Throwable ignored) {}
-            return new Snapshot(0L, StatusContract.STAGE_NONE, "", "", "", 0,
+            return new Snapshot(0L, 0L, StatusContract.STAGE_NONE, "", "", "", 0,
                     false, "诊断缓存已自动修复", "", -1, -1L, -1L,
                     "Unknown", Double.NaN, false, "");
         }
@@ -204,6 +208,7 @@ public final class DiagnosticStore {
 
     public static final class Snapshot {
         public final long timestamp;
+        public final long bootElapsed;
         public final int stage;
         public final String version;
         public final String hookClass;
@@ -220,12 +225,13 @@ public final class DiagnosticStore {
         public final boolean sysfsReadable;
         public final String events;
 
-        Snapshot(long timestamp, int stage, String version, String hookClass,
+        Snapshot(long timestamp, long bootElapsed, int stage, String version, String hookClass,
                  String hookMethod, int targetCount, boolean runtimeDisabled,
                  String lastError, String lastApplied, int level, long counter,
                  long full, String batteryStatus, double estimated,
                  boolean sysfsReadable, String events) {
             this.timestamp = timestamp;
+            this.bootElapsed = bootElapsed;
             this.stage = stage;
             this.version = version;
             this.hookClass = hookClass;
@@ -244,7 +250,14 @@ public final class DiagnosticStore {
         }
 
         public boolean heartbeatFresh(long now) {
-            return timestamp > 0 && now - timestamp < 90_000;
+            if (timestamp <= 0) return false;
+            long wallAge = now - timestamp;
+            long elapsedAge = bootElapsed > 0
+                    ? SystemClock.elapsedRealtime() - bootElapsed : wallAge;
+            return wallAge >= 0
+                    && wallAge < StatusContract.HEARTBEAT_FRESH_MS
+                    && elapsedAge >= 0
+                    && elapsedAge < StatusContract.HEARTBEAT_FRESH_MS;
         }
     }
 

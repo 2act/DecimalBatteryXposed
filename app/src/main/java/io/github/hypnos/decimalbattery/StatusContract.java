@@ -28,6 +28,10 @@ public final class StatusContract {
     public static final String EXTRA_ESTIMATED = "estimated";
     public static final String EXTRA_SYSFS_READABLE = "sysfs_readable";
     public static final String EXTRA_TIMESTAMP = "timestamp";
+    public static final String EXTRA_BOOT_ELAPSED = "boot_elapsed";
+
+    public static final long SYSTEMUI_HEARTBEAT_INTERVAL_MS = 5_000L;
+    public static final long HEARTBEAT_FRESH_MS = 18_000L;
 
     public static final int STAGE_NONE = 0;
     public static final int STAGE_LOADED = 1;

@@ -53,7 +53,7 @@ public final class ModuleConfig {
             putInt(editor, all, KEY_FONT_SCALE, DEFAULT_FONT_SCALE, 70, 140);
             putString(editor, all, KEY_FONT_STYLE, DEFAULT_FONT_STYLE);
             putBoolean(editor, all, KEY_SHOW_PERCENT, true);
-            putBoolean(editor, all, KEY_FALLBACK_HOOK, false);
+            putBoolean(editor, all, KEY_FALLBACK_HOOK, true);
             putBoolean(editor, all, KEY_DEBUG_LOG, false);
             editor.commit();
         } catch (Throwable ignored) {
@@ -64,7 +64,7 @@ public final class ModuleConfig {
                         .putInt(KEY_FONT_SCALE, DEFAULT_FONT_SCALE)
                         .putString(KEY_FONT_STYLE, DEFAULT_FONT_STYLE)
                         .putBoolean(KEY_SHOW_PERCENT, true)
-                        .putBoolean(KEY_FALLBACK_HOOK, false)
+                        .putBoolean(KEY_FALLBACK_HOOK, true)
                         .putBoolean(KEY_DEBUG_LOG, false)
                         .commit();
             } catch (Throwable ignoredAgain) {
@@ -115,7 +115,7 @@ public final class ModuleConfig {
                     clamp(preferences.getInt(KEY_FONT_SCALE, DEFAULT_FONT_SCALE), 70, 140),
                     normalizeFontStyle(preferences.getString(KEY_FONT_STYLE, DEFAULT_FONT_STYLE)),
                     preferences.getBoolean(KEY_SHOW_PERCENT, true),
-                    preferences.getBoolean(KEY_FALLBACK_HOOK, false),
+                    preferences.getBoolean(KEY_FALLBACK_HOOK, true),
                     preferences.getBoolean(KEY_DEBUG_LOG, false)
             );
         } catch (Throwable ignored) {
@@ -168,7 +168,7 @@ public final class ModuleConfig {
 
         public static RuntimeConfig defaults() {
             return new RuntimeConfig(true, DEFAULT_DECIMALS, DEFAULT_FONT_SCALE,
-                    DEFAULT_FONT_STYLE, true, false, false);
+                    DEFAULT_FONT_STYLE, true, true, false);
         }
 
         @Override

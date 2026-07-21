@@ -92,6 +92,8 @@ public final class MainActivity extends Activity {
     private TextView targetValue;
     private TextView calculationValue;
     private TextView sensorValue;
+    private TextView rootValue;
+    private String rootState = "尚未检测";
     private TextView previewValue;
     private TextView fontScaleValue;
     private BatteryCurveView curveView;
@@ -341,6 +343,7 @@ public final class MainActivity extends Activity {
         targetValue = addStatusRow(card, "状态栏文字视图", "等待检测");
         calculationValue = addStatusRow(card, "小数计算链路", "正在独立检测");
         sensorValue = addStatusRow(card, "电池传感器", "正在读取");
+        rootValue = addStatusRow(card, "Root 授权", "尚未检测");
         return card;
     }
 
@@ -430,8 +433,8 @@ public final class MainActivity extends Activity {
         percent.setOnCheckedChangeListener((button, checked) -> saveBoolean(
                 ModuleConfig.KEY_SHOW_PERCENT, checked));
 
-        Switch fallback = addSwitch(card, "兼容回退 Hook", "仅直接 Hook 失败时开启；需重启 SystemUI",
-                preferences.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, false));
+        Switch fallback = addSwitch(card, "兼容回退 Hook", "默认开启；关闭后仅维护已识别视图，需重启 SystemUI",
+                preferences.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, true));
         fallback.setOnCheckedChangeListener((button, checked) -> saveBoolean(
                 ModuleConfig.KEY_FALLBACK_HOOK, checked));
 
@@ -509,7 +512,7 @@ public final class MainActivity extends Activity {
         if (fresh) {
             styleChip(moduleChip, "SystemUI 已连接", successColor);
         } else if (appProcessHooked) {
-            styleChip(moduleChip, "LSPosed 已启用", warningColor);
+            styleChip(moduleChip, "应用进程已 Hook", warningColor);
         } else {
             styleChip(moduleChip, "未检测到 LSPosed", errorColor);
         }
@@ -552,6 +555,9 @@ public final class MainActivity extends Activity {
         } else {
             sensorValue.setText("不可读：" + emptyAs(localProbe.error, "未知原因"));
         }
+        if (rootValue != null) {
+            rootValue.setText(rootState);
+        }
 
         conclusionText.setText(buildConclusion(snapshot, fresh, appProcessHooked));
         int conclusionColor = diagnosisColor(snapshot, fresh);
@@ -565,10 +571,10 @@ public final class MainActivity extends Activity {
     private String buildConclusion(DiagnosticStore.Snapshot snapshot, boolean fresh, boolean appProcessHooked) {
         if (!fresh) {
             if (appProcessHooked && localProbe.usable()) {
-                return "LSPosed 已在本应用进程中生效，本地电量计算正常；SystemUI 尚未回传状态。请确认作用域同时勾选“小数电量”和“系统界面”，然后重启系统界面。";
+                return "本应用进程本次启动已被 LSPosed Hook，本地电量计算正常；SystemUI 尚未回传状态。请确认作用域同时勾选“小数电量”和“系统界面”，然后重启系统界面。";
             }
             if (appProcessHooked) {
-                return "LSPosed 已在本应用进程中生效，但 SystemUI 尚未回传状态。请确认作用域包含 com.android.systemui，并重启系统界面。";
+                return "本应用进程本次启动已被 LSPosed Hook，但 SystemUI 尚未回传状态。请确认作用域包含 com.android.systemui，并重启系统界面。";
             }
             if (localProbe.usable()) {
                 return "本地电量计算正常，但尚未检测到 LSPosed 模块运行。请在作用域中同时勾选本应用和系统界面。";
@@ -613,6 +619,7 @@ public final class MainActivity extends Activity {
         lastProbeTime = System.currentTimeMillis();
         executor.execute(() -> {
             BatteryProbe.Result result = BatteryProbe.read();
+            String newRootState = probeRootState();
             double estimated = Double.NaN;
             if (result.usable()) {
                 estimated = localEstimator.estimate(result.level, result.counter,
@@ -621,6 +628,7 @@ public final class MainActivity extends Activity {
                         estimated, result.level, result.counter, result.status);
             }
             localProbe = result;
+            rootState = newRootState;
             probeInFlight.set(false);
             mainHandler.post(() -> {
                 refreshDashboard();
@@ -633,7 +641,36 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private String probeRootState() {
+        Process process = null;
+        try {
+            process = new ProcessBuilder("su", "-c", "id -u").redirectErrorStream(true).start();
+            StringBuilder output = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                String line;
+                while ((line = reader.readLine()) != null) output.append(line).append(' ');
+            }
+            if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                return "授权超时或被拒绝";
+            }
+            String text = output.toString().trim();
+            if (process.exitValue() == 0 && "0".equals(text)) return "已授权（uid=0）";
+            return "未获得 Root：su 返回 " + process.exitValue()
+                    + (TextUtils.isEmpty(text) ? "" : " · " + text);
+        } catch (Throwable t) {
+            return "未获得 Root：" + t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : " · " + t.getMessage());
+        } finally {
+            if (process != null) process.destroy();
+        }
+    }
+
+
     private void restartSystemUi() {
+        DiagnosticStore.clearAll(this);
+        refreshDashboard();
         Toast.makeText(this, "正在重启系统界面，状态栏会短暂消失",
                 Toast.LENGTH_LONG).show();
         executor.execute(() -> {
