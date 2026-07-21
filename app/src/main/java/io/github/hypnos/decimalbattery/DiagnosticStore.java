@@ -92,30 +92,45 @@ public final class DiagnosticStore {
 
     public static Snapshot read(Context context) {
         SharedPreferences p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        return new Snapshot(
-                p.getLong(StatusContract.EXTRA_TIMESTAMP, 0L),
-                p.getInt(StatusContract.EXTRA_STAGE, StatusContract.STAGE_NONE),
-                p.getString(StatusContract.EXTRA_VERSION, ""),
-                p.getString(StatusContract.EXTRA_HOOK_CLASS, ""),
-                p.getString(StatusContract.EXTRA_HOOK_METHOD, ""),
-                p.getInt(StatusContract.EXTRA_TARGET_COUNT, 0),
-                p.getBoolean(StatusContract.EXTRA_RUNTIME_DISABLED, false),
-                p.getString(StatusContract.EXTRA_LAST_ERROR, ""),
-                p.getString(StatusContract.EXTRA_LAST_APPLIED, ""),
-                p.getInt(StatusContract.EXTRA_LEVEL, -1),
-                p.getLong(StatusContract.EXTRA_COUNTER, -1L),
-                p.getLong(StatusContract.EXTRA_FULL, -1L),
-                p.getString(StatusContract.EXTRA_STATUS, "Unknown"),
-                Double.longBitsToDouble(p.getLong("estimated_bits",
-                        Double.doubleToRawLongBits(Double.NaN))),
-                p.getBoolean(StatusContract.EXTRA_SYSFS_READABLE, false),
-                p.getString(KEY_EVENTS, "")
-        );
+        try {
+            return new Snapshot(
+                    p.getLong(StatusContract.EXTRA_TIMESTAMP, 0L),
+                    p.getInt(StatusContract.EXTRA_STAGE, StatusContract.STAGE_NONE),
+                    p.getString(StatusContract.EXTRA_VERSION, ""),
+                    p.getString(StatusContract.EXTRA_HOOK_CLASS, ""),
+                    p.getString(StatusContract.EXTRA_HOOK_METHOD, ""),
+                    p.getInt(StatusContract.EXTRA_TARGET_COUNT, 0),
+                    p.getBoolean(StatusContract.EXTRA_RUNTIME_DISABLED, false),
+                    p.getString(StatusContract.EXTRA_LAST_ERROR, ""),
+                    p.getString(StatusContract.EXTRA_LAST_APPLIED, ""),
+                    p.getInt(StatusContract.EXTRA_LEVEL, -1),
+                    p.getLong(StatusContract.EXTRA_COUNTER, -1L),
+                    p.getLong(StatusContract.EXTRA_FULL, -1L),
+                    p.getString(StatusContract.EXTRA_STATUS, "Unknown"),
+                    Double.longBitsToDouble(p.getLong("estimated_bits",
+                            Double.doubleToRawLongBits(Double.NaN))),
+                    p.getBoolean(StatusContract.EXTRA_SYSFS_READABLE, false),
+                    p.getString(KEY_EVENTS, "")
+            );
+        } catch (Throwable corruptState) {
+            // v3.0.0 must never crash because an older diagnostic key had another type.
+            try { p.edit().clear().commit(); } catch (Throwable ignored) {}
+            return new Snapshot(0L, StatusContract.STAGE_NONE, "", "", "", 0,
+                    false, "诊断缓存已自动修复", "", -1, -1L, -1L,
+                    "Unknown", Double.NaN, false, "");
+        }
     }
 
     public static List<Sample> samples(Context context) {
-        String raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_SAMPLES, "");
+        String raw;
+        try {
+            raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_SAMPLES, "");
+        } catch (Throwable corruptSamples) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().remove(KEY_SAMPLES).apply();
+            return Collections.emptyList();
+        }
         if (raw == null || raw.isEmpty()) return Collections.emptyList();
         ArrayList<Sample> result = new ArrayList<>();
         for (String line : raw.split("\\n")) {

@@ -31,12 +31,75 @@ public final class ModuleConfig {
                     PREFS_NAME, Context.MODE_WORLD_READABLE);
             lastOpenWasWorldReadable = true;
             return preferences;
-        } catch (SecurityException ignored) {
-            // This happens when the module is not enabled/loaded yet. The UI still remains usable,
-            // but the user should enable the module and reopen it before expecting SystemUI to read it.
+        } catch (Throwable ignored) {
+            // Android 7+ normally throws SecurityException. Some vendor frameworks wrap or replace
+            // it with another RuntimeException, so never let preference mode selection crash the UI.
             lastOpenWasWorldReadable = false;
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         }
+    }
+
+    /**
+     * Migrates settings left by older builds and repairs keys whose stored type is incompatible.
+     * SharedPreferences getters throw ClassCastException when an old build used a different type.
+     */
+    public static void sanitizeForUi(SharedPreferences preferences) {
+        if (preferences == null) return;
+        try {
+            java.util.Map<String, ?> all = preferences.getAll();
+            SharedPreferences.Editor editor = preferences.edit();
+            putBoolean(editor, all, KEY_ENABLED, true);
+            putInt(editor, all, KEY_DECIMALS, DEFAULT_DECIMALS, 0, 3);
+            putInt(editor, all, KEY_FONT_SCALE, DEFAULT_FONT_SCALE, 70, 140);
+            putString(editor, all, KEY_FONT_STYLE, DEFAULT_FONT_STYLE);
+            putBoolean(editor, all, KEY_SHOW_PERCENT, true);
+            putBoolean(editor, all, KEY_FALLBACK_HOOK, false);
+            putBoolean(editor, all, KEY_DEBUG_LOG, false);
+            editor.commit();
+        } catch (Throwable ignored) {
+            try {
+                preferences.edit().clear()
+                        .putBoolean(KEY_ENABLED, true)
+                        .putInt(KEY_DECIMALS, DEFAULT_DECIMALS)
+                        .putInt(KEY_FONT_SCALE, DEFAULT_FONT_SCALE)
+                        .putString(KEY_FONT_STYLE, DEFAULT_FONT_STYLE)
+                        .putBoolean(KEY_SHOW_PERCENT, true)
+                        .putBoolean(KEY_FALLBACK_HOOK, false)
+                        .putBoolean(KEY_DEBUG_LOG, false)
+                        .commit();
+            } catch (Throwable ignoredAgain) {
+                // The recovery Activity can still open with in-memory defaults.
+            }
+        }
+    }
+
+    private static void putBoolean(SharedPreferences.Editor editor, java.util.Map<String, ?> all,
+                                   String key, boolean fallback) {
+        Object value = all.get(key);
+        if (value instanceof Boolean) editor.putBoolean(key, (Boolean) value);
+        else if (value instanceof Number) editor.putBoolean(key, ((Number) value).intValue() != 0);
+        else if (value instanceof String) editor.putBoolean(key,
+                Boolean.parseBoolean(((String) value).trim()));
+        else editor.putBoolean(key, fallback);
+    }
+
+    private static void putInt(SharedPreferences.Editor editor, java.util.Map<String, ?> all,
+                               String key, int fallback, int min, int max) {
+        Object value = all.get(key);
+        int parsed = fallback;
+        try {
+            if (value instanceof Number) parsed = ((Number) value).intValue();
+            else if (value instanceof String) parsed = Integer.parseInt(((String) value).trim());
+        } catch (Throwable ignored) {
+            parsed = fallback;
+        }
+        editor.putInt(key, clamp(parsed, min, max));
+    }
+
+    private static void putString(SharedPreferences.Editor editor, java.util.Map<String, ?> all,
+                                  String key, String fallback) {
+        Object value = all.get(key);
+        editor.putString(key, value == null ? fallback : String.valueOf(value));
     }
 
     public static boolean wasWorldReadableOpenSuccessful() {

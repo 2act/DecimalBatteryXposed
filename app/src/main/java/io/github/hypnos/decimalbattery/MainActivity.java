@@ -61,6 +61,8 @@ public final class MainActivity extends Activity {
     private BatteryProbe.Result localProbe = BatteryProbe.Result.invalid("尚未检测");
     private long lastProbeTime;
     private boolean dark;
+    private boolean uiReady;
+    private String startupFailure = "";
 
     private int backgroundColor;
     private int cardColor;
@@ -92,21 +94,42 @@ public final class MainActivity extends Activity {
 
     private final Runnable refreshRunnable = new Runnable() {
         @Override public void run() {
-            refreshDashboard();
-            long now = System.currentTimeMillis();
-            if (now - lastProbeTime >= PROBE_INTERVAL_MS) requestLocalProbe(false);
-            mainHandler.postDelayed(this, 1_000L);
+            if (!uiReady) return;
+            try {
+                refreshDashboard();
+                long now = System.currentTimeMillis();
+                if (now - lastProbeTime >= PROBE_INTERVAL_MS) requestLocalProbe(false);
+                mainHandler.postDelayed(this, 1_000L);
+            } catch (Throwable error) {
+                uiReady = false;
+                startupFailure = stackTrace(error);
+                saveStartupFailure(startupFailure);
+                showRecoveryUi(startupFailure);
+            }
         }
     };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            initializeUi();
+            uiReady = true;
+        } catch (Throwable error) {
+            uiReady = false;
+            startupFailure = stackTrace(error);
+            saveStartupFailure(startupFailure);
+            showRecoveryUi(startupFailure);
+        }
+    }
+
+    private void initializeUi() {
         dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         initColors();
         configureWindow();
         preferences = ModuleConfig.openForUi(this);
+        ModuleConfig.sanitizeForUi(preferences);
         setContentView(buildContent());
         updateSettingControls();
     }
@@ -114,6 +137,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!uiReady) return;
         mainHandler.removeCallbacks(refreshRunnable);
         mainHandler.post(refreshRunnable);
         requestLocalProbe(true);
@@ -121,7 +145,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
-        mainHandler.removeCallbacks(refreshRunnable);
+        if (uiReady) mainHandler.removeCallbacks(refreshRunnable);
         super.onPause();
     }
 
@@ -197,7 +221,7 @@ public final class MainActivity extends Activity {
         root.addView(buildSettingsCard(), matchWrapWithBottom(14));
         root.addView(buildActionsCard(), matchWrapWithBottom(14));
 
-        TextView footer = text("v3.0.0 · 仅作用于 com.android.systemui · 异常自动熔断",
+        TextView footer = text("v3.0.1 · 启动防闪退 · 仅作用于 com.android.systemui",
                 12, secondaryTextColor, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
         footer.setPadding(0, dp(6), 0, dp(8));
@@ -214,7 +238,8 @@ public final class MainActivity extends Activity {
         TextView label = text("当前小数电量", 13, secondaryTextColor, Typeface.NORMAL);
         valueBox.addView(label, matchWrap());
         heroValue = text("—", 46, primaryTextColor, Typeface.BOLD);
-        heroValue.setLetterSpacing(-0.035f);
+        // Avoid vendor TextView implementation differences during startup.
+        heroValue.setLetterSpacing(0f);
         valueBox.addView(heroValue, matchWrap());
         heroSource = text("正在建立诊断链路", 13, secondaryTextColor, Typeface.NORMAL);
         valueBox.addView(heroSource, matchWrap());
@@ -695,6 +720,95 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void showRecoveryUi(String details) {
+        try {
+            mainHandler.removeCallbacks(refreshRunnable);
+            LinearLayout root = new LinearLayout(this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setPadding(dp(22), dp(28), dp(22), dp(28));
+            root.setBackgroundColor(Color.rgb(245, 245, 247));
+
+            TextView title = new TextView(this);
+            title.setText("小数电量 · 安全恢复模式");
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 25);
+            title.setTextColor(Color.rgb(28, 28, 30));
+            title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            root.addView(title, new LinearLayout.LayoutParams(-1, -2));
+
+            TextView summary = new TextView(this);
+            summary.setText("主界面初始化发生异常，但应用已拦截闪退。先点击“重置界面设置并重开”；若仍异常，再复制下面的崩溃信息。");
+            summary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            summary.setTextColor(Color.rgb(80, 80, 86));
+            summary.setPadding(0, dp(12), 0, dp(18));
+            root.addView(summary, new LinearLayout.LayoutParams(-1, -2));
+
+            Button reset = new Button(this);
+            reset.setText("重置界面设置并重开");
+            reset.setAllCaps(false);
+            reset.setOnClickListener(v -> {
+                try {
+                    SharedPreferences prefs = getSharedPreferences(
+                            ModuleConfig.PREFS_NAME, Context.MODE_PRIVATE);
+                    prefs.edit().clear().commit();
+                    DiagnosticStore.clearAll(this);
+                    recreate();
+                } catch (Throwable ignored) {
+                    recreate();
+                }
+            });
+            root.addView(reset, new LinearLayout.LayoutParams(-1, dp(52)));
+
+            Button copy = new Button(this);
+            copy.setText("复制崩溃信息");
+            copy.setAllCaps(false);
+            copy.setOnClickListener(v -> copy(details));
+            LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(-1, dp(48));
+            copyParams.topMargin = dp(10);
+            root.addView(copy, copyParams);
+
+            TextView trace = new TextView(this);
+            trace.setText(details);
+            trace.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            trace.setTextColor(Color.rgb(110, 35, 35));
+            trace.setTypeface(Typeface.MONOSPACE);
+            trace.setTextIsSelectable(true);
+            trace.setPadding(0, dp(18), 0, dp(30));
+
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(root, new ScrollView.LayoutParams(-1, -2));
+            root.addView(trace, new LinearLayout.LayoutParams(-1, -2));
+            setContentView(scroll);
+        } catch (Throwable ignored) {
+            TextView emergency = new TextView(this);
+            emergency.setText("小数电量启动失败\n\n" + details);
+            emergency.setTextIsSelectable(true);
+            emergency.setPadding(24, 24, 24, 24);
+            setContentView(emergency);
+        }
+    }
+
+    private void saveStartupFailure(String details) {
+        try {
+            getSharedPreferences("startup_crash", Context.MODE_PRIVATE)
+                    .edit().putLong("time", System.currentTimeMillis())
+                    .putString("trace", details).commit();
+        } catch (Throwable ignored) {
+            // Never throw while handling a crash.
+        }
+    }
+
+    private String stackTrace(Throwable error) {
+        try {
+            java.io.StringWriter writer = new java.io.StringWriter();
+            java.io.PrintWriter printer = new java.io.PrintWriter(writer);
+            error.printStackTrace(printer);
+            printer.flush();
+            return writer.toString();
+        } catch (Throwable ignored) {
+            return error.getClass().getName() + ": " + error.getMessage();
+        }
+    }
+
     private TextView addStatusRow(LinearLayout card, String label, String initial) {
         LinearLayout row = horizontal();
         row.setGravity(Gravity.TOP);
@@ -725,7 +839,8 @@ public final class MainActivity extends Activity {
         row.addView(labels, weightWrap(1));
         Switch toggle = new Switch(this);
         toggle.setChecked(checked);
-        toggle.setButtonTintList(null);
+        // Do not call setButtonTintList(null): some vendor framework Switch implementations
+        // dereference a missing button drawable during construction.
         row.addView(toggle, wrapWrap());
         card.addView(row, matchWrap());
         return toggle;

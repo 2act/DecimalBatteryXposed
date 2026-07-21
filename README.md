@@ -2,9 +2,9 @@
 
 面向小米 17 / HyperOS 的轻量 LSPosed 状态栏小数电量模块。
 
-v3.0.0 不再只靠日志猜测是否生效：SystemUI 会向应用发送显式诊断心跳，首页直接显示模块是否被 LSPosed 加载、类与方法是否命中、TextView 是否找到、电池节点是否可读、计算是否有效，以及最终写入的状态栏文字。
+v3.0.1 不再只靠日志猜测是否生效：SystemUI 会向应用发送显式诊断心跳，首页直接显示模块是否被 LSPosed 加载、类与方法是否命中、TextView 是否找到、电池节点是否可读、计算是否有效，以及最终写入的状态栏文字。
 
-## v3.0.0 重点修复
+## v3.0.1 重点修复
 
 - 精确适配 `com.android.systemui.statusbar.views.MiuiBatteryMeterView`。
 - 新增当前 HyperOS 关键刷新方法 `updateAll$1`。
@@ -86,21 +86,21 @@ com.android.systemui
 
 - 在 Actions 页面手动执行 `Run workflow`；
 - 推送名称包含 `dev` 的分支，例如 `dev`、`feature-dev`、`dev/ui`；
-- 推送 `v*` 标签，例如 `v3.0.0`；
+- 推送 `v*` 标签，例如 `v3.0.1`；
 - 推送 `build-*` 标签，例如 `build-test-01`。
 
 ```bash
 git checkout -b dev
 git add .
-git commit -m "DecimalBattery v3.0.0"
+git commit -m "DecimalBattery v3.0.1"
 git push -u origin dev
 ```
 
 正式标签：
 
 ```bash
-git tag v3.0.0
-git push origin v3.0.0
+git tag v3.0.1
+git push origin v3.0.1
 ```
 
 标签构建会自动创建 GitHub Release。
