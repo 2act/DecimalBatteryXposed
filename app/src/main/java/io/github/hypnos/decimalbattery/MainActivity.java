@@ -5,843 +5,910 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.graphics.Canvas;
+import android.content.res.Configuration;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.ArrayAdapter;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.Button;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.Spinner;
+import android.widget.Space;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileReader;
 import java.io.InputStreamReader;
+import java.text.DateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Dependency-free MIUIX-like configuration, diagnostics and battery telemetry UI. */
+/** MIUIX-inspired control center and end-to-end diagnostics dashboard. */
 public final class MainActivity extends Activity {
-    private static final int C_BG_TOP = 0xFFF4F7F4;
-    private static final int C_BG_BOTTOM = 0xFFEFF4EF;
-    private static final int C_CARD = 0xF7FFFFFF;
-    private static final int C_TEXT = 0xFF161D18;
-    private static final int C_MUTED = 0xFF69736A;
-    private static final int C_LINE = 0xFFE2E9E1;
-    private static final int C_GREEN = 0xFF20B66B;
-    private static final int C_ORANGE = 0xFFFF8A2A;
-    private static final int C_RED = 0xFFE5484D;
+    private static final long PROBE_INTERVAL_MS = 10_000L;
 
-    private static final String[] FONT_LABELS = {
-            "跟随系统", "常规", "中等（Medium）", "粗体", "等宽"
-    };
-    private static final String[] FONT_VALUES = {
-            "system", "normal", "medium", "bold", "monospace"
-    };
-
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private final ArrayList<BatteryPoint> history = new ArrayList<>();
-    private final Runnable telemetryTicker = new Runnable() {
-        @Override public void run() {
-            updateTelemetry();
-            handler.postDelayed(this, 5_000);
-        }
-    };
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "DecimalBattery-AppWorker");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicBoolean probeInFlight = new AtomicBoolean(false);
+    private final DecimalEstimator localEstimator = new DecimalEstimator();
 
     private SharedPreferences preferences;
-    private TextView activationStatus;
-    private TextView hookStatus;
-    private TextView prefsStatus;
-    private TextView diagnosticSummary;
-    private TextView decimalValue;
-    private TextView sensorDetails;
-    private TextView preview;
-    private TextView fontScaleLabel;
-    private TextView logView;
-    private Button refreshLogButton;
-    private BatteryChartView chartView;
+    private BatteryProbe.Result localProbe = BatteryProbe.Result.invalid("尚未检测");
+    private long lastProbeTime;
+    private boolean dark;
 
-    /** Replaced to true by LSPosed when the module is enabled for this app scope. */
-    public static boolean isModuleActive() {
-        return false;
-    }
+    private int backgroundColor;
+    private int cardColor;
+    private int cardSecondaryColor;
+    private int primaryTextColor;
+    private int secondaryTextColor;
+    private int dividerColor;
+    private int accentColor;
+    private int successColor;
+    private int warningColor;
+    private int errorColor;
+
+    private TextView heroValue;
+    private TextView heroSource;
+    private TextView moduleChip;
+    private TextView hookChip;
+    private TextView conclusionText;
+    private TextView stageValue;
+    private TextView classValue;
+    private TextView targetValue;
+    private TextView calculationValue;
+    private TextView sensorValue;
+    private TextView previewValue;
+    private TextView fontScaleValue;
+    private BatteryCurveView curveView;
+    private ProgressBar levelProgress;
+    private final List<Button> decimalButtons = new ArrayList<>();
+    private final List<Button> fontButtons = new ArrayList<>();
+
+    private final Runnable refreshRunnable = new Runnable() {
+        @Override public void run() {
+            refreshDashboard();
+            long now = System.currentTimeMillis();
+            if (now - lastProbeTime >= PROBE_INTERVAL_MS) requestLocalProbe(false);
+            mainHandler.postDelayed(this, 1_000L);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        initColors();
+        configureWindow();
         preferences = ModuleConfig.openForUi(this);
-        ensureDefaults();
-        setContentView(buildUi());
-        updatePreview();
-        updateActivationCards(null);
-        updateTelemetry();
-        handler.postDelayed(telemetryTicker, 5_000);
+        setContentView(buildContent());
+        updateSettingControls();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        mainHandler.removeCallbacks(refreshRunnable);
+        mainHandler.post(refreshRunnable);
+        requestLocalProbe(true);
+    }
+
+    @Override
+    protected void onPause() {
+        mainHandler.removeCallbacks(refreshRunnable);
+        super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        handler.removeCallbacksAndMessages(null);
         executor.shutdownNow();
         super.onDestroy();
     }
 
-    private void ensureDefaults() {
-        if (!preferences.contains(ModuleConfig.KEY_ENABLED)) {
-            preferences.edit()
-                    .putBoolean(ModuleConfig.KEY_ENABLED, true)
-                    .putInt(ModuleConfig.KEY_DECIMALS, ModuleConfig.DEFAULT_DECIMALS)
-                    .putInt(ModuleConfig.KEY_FONT_SCALE, ModuleConfig.DEFAULT_FONT_SCALE)
-                    .putString(ModuleConfig.KEY_FONT_STYLE, ModuleConfig.DEFAULT_FONT_STYLE)
-                    .putBoolean(ModuleConfig.KEY_SHOW_PERCENT, true)
-                    .putBoolean(ModuleConfig.KEY_FALLBACK_HOOK, false)
-                    .putBoolean(ModuleConfig.KEY_DEBUG_LOG, false)
-                    .apply();
+    private void initColors() {
+        accentColor = Color.rgb(52, 130, 255);
+        successColor = Color.rgb(43, 164, 95);
+        warningColor = Color.rgb(236, 151, 31);
+        errorColor = Color.rgb(232, 73, 73);
+        if (dark) {
+            backgroundColor = Color.rgb(14, 14, 16);
+            cardColor = Color.rgb(28, 28, 31);
+            cardSecondaryColor = Color.rgb(38, 38, 42);
+            primaryTextColor = Color.rgb(245, 245, 247);
+            secondaryTextColor = Color.rgb(162, 162, 170);
+            dividerColor = Color.rgb(53, 53, 58);
+        } else {
+            backgroundColor = Color.rgb(245, 245, 247);
+            cardColor = Color.WHITE;
+            cardSecondaryColor = Color.rgb(242, 243, 247);
+            primaryTextColor = Color.rgb(28, 28, 30);
+            secondaryTextColor = Color.rgb(116, 116, 124);
+            dividerColor = Color.rgb(225, 225, 230);
         }
     }
 
-    private View buildUi() {
-        ScrollView scrollView = new ScrollView(this);
-        scrollView.setFillViewport(false);
-        GradientDrawable background = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM, new int[]{C_BG_TOP, C_BG_BOTTOM});
-        scrollView.setBackground(background);
+    private void configureWindow() {
+        Window window = getWindow();
+        window.setStatusBarColor(backgroundColor);
+        window.setNavigationBarColor(backgroundColor);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null && !dark) {
+                controller.setSystemBarsAppearance(
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        } else if (!dark) {
+            window.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                            | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        }
+    }
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(16), dp(18), dp(24));
-        scrollView.addView(root, new ScrollView.LayoutParams(-1, -2));
+    private View buildContent() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(backgroundColor);
+        scroll.setClipToPadding(false);
 
-        TextView title = text("小数电量", 30, C_TEXT, true);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        LinearLayout root = vertical();
+        int side = dp(18);
+        root.setPadding(side, dp(18), side, dp(40));
+        scroll.addView(root, matchWrap());
+
+        TextView title = text("小数电量", 34, primaryTextColor, Typeface.BOLD);
         root.addView(title, matchWrap());
-
-        TextView subtitle = text("MIUIX 风格控制台 · LSPosed / SystemUI 诊断 / 电池估算", 14, C_MUTED, false);
-        subtitle.setPadding(0, dp(4), 0, dp(12));
+        TextView subtitle = text("HyperOS 状态栏增强 · MIUIX 控制中心", 14,
+                secondaryTextColor, Typeface.NORMAL);
+        subtitle.setPadding(0, dp(2), 0, dp(20));
         root.addView(subtitle, matchWrap());
 
-        LinearLayout hero = card(root, 24, dp(16));
-        TextView heroLabel = text("当前估算小数电量", 13, C_MUTED, false);
-        hero.addView(heroLabel, matchWrap());
-        decimalValue = text("--.-%", 44, C_TEXT, true);
-        decimalValue.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        hero.addView(decimalValue, matchWrap());
-        sensorDetails = text("等待电池传感器数据", 13, C_MUTED, false);
-        sensorDetails.setPadding(0, dp(4), 0, 0);
-        hero.addView(sensorDetails, matchWrap());
+        root.addView(buildHeroCard(), matchWrapWithBottom(14));
+        root.addView(buildDiagnosisCard(), matchWrapWithBottom(14));
+        root.addView(buildCurveCard(), matchWrapWithBottom(14));
+        root.addView(buildSettingsCard(), matchWrapWithBottom(14));
+        root.addView(buildActionsCard(), matchWrapWithBottom(14));
 
-        chartView = new BatteryChartView(this);
-        LinearLayout.LayoutParams chartParams = new LinearLayout.LayoutParams(-1, dp(156));
-        chartParams.topMargin = dp(14);
-        hero.addView(chartView, chartParams);
+        TextView footer = text("v3.0.0 · 仅作用于 com.android.systemui · 异常自动熔断",
+                12, secondaryTextColor, Typeface.NORMAL);
+        footer.setGravity(Gravity.CENTER);
+        footer.setPadding(0, dp(6), 0, dp(8));
+        root.addView(footer, matchWrap());
+        return scroll;
+    }
 
-        LinearLayout statusGrid = new LinearLayout(this);
-        statusGrid.setOrientation(LinearLayout.VERTICAL);
-        statusGrid.setPadding(0, dp(10), 0, 0);
-        root.addView(statusGrid, matchWrap());
-        activationStatus = statusPill(statusGrid, "模块激活", C_ORANGE);
-        hookStatus = statusPill(statusGrid, "Hook 状态", C_ORANGE);
-        prefsStatus = statusPill(statusGrid, "配置共享", C_ORANGE);
+    private View buildHeroCard() {
+        LinearLayout card = card();
+        LinearLayout top = horizontal();
+        top.setGravity(Gravity.CENTER_VERTICAL);
 
-        diagnosticSummary = text("点击刷新诊断后会判断：模块是否被 LSPosed 加载、SystemUI 是否进入 Hook、是否注册到电量 TextView、传感器是否能算出小数。", 13, C_MUTED, false);
-        diagnosticSummary.setPadding(dp(4), dp(8), dp(4), dp(4));
-        root.addView(diagnosticSummary, matchWrap());
+        LinearLayout valueBox = vertical();
+        TextView label = text("当前小数电量", 13, secondaryTextColor, Typeface.NORMAL);
+        valueBox.addView(label, matchWrap());
+        heroValue = text("—", 46, primaryTextColor, Typeface.BOLD);
+        heroValue.setLetterSpacing(-0.035f);
+        valueBox.addView(heroValue, matchWrap());
+        heroSource = text("正在建立诊断链路", 13, secondaryTextColor, Typeface.NORMAL);
+        valueBox.addView(heroSource, matchWrap());
+        top.addView(valueBox, weightWrap(1));
 
-        LinearLayout controls = card(root, 22, dp(14));
-        addSectionTitle(controls, "显示设置");
+        TextView batteryIcon = text("⚡", 28, Color.WHITE, Typeface.BOLD);
+        batteryIcon.setGravity(Gravity.CENTER);
+        batteryIcon.setBackground(round(accentColor, 22));
+        top.addView(batteryIcon, fixed(dp(58), dp(58)));
+        card.addView(top, matchWrap());
 
-        Switch enabled = addSwitch(controls, "启用状态栏小数电量",
+        levelProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        levelProgress.setMax(1000);
+        levelProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(accentColor));
+        levelProgress.setProgressBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(cardSecondaryColor));
+        LinearLayout.LayoutParams progressParams = match(dp(5));
+        progressParams.topMargin = dp(18);
+        card.addView(levelProgress, progressParams);
+
+        LinearLayout chips = horizontal();
+        chips.setPadding(0, dp(16), 0, 0);
+        moduleChip = chip("LSPosed 待确认", secondaryTextColor, cardSecondaryColor);
+        hookChip = chip("Hook 待确认", secondaryTextColor, cardSecondaryColor);
+        chips.addView(moduleChip, wrapWrapWithEnd(8));
+        chips.addView(hookChip, wrapWrap());
+        card.addView(chips, matchWrap());
+        return card;
+    }
+
+    private View buildDiagnosisCard() {
+        LinearLayout card = card();
+        addSectionHeader(card, "运行诊断", "直接告诉你卡在哪一步");
+
+        conclusionText = text("等待 SystemUI 心跳…", 15, primaryTextColor, Typeface.BOLD);
+        conclusionText.setPadding(dp(14), dp(12), dp(14), dp(12));
+        conclusionText.setBackground(round(cardSecondaryColor, 16));
+        card.addView(conclusionText, matchWrapWithBottom(12));
+
+        stageValue = addStatusRow(card, "LSPosed / SystemUI", "未收到心跳");
+        classValue = addStatusRow(card, "小米类与方法", "等待检测");
+        targetValue = addStatusRow(card, "状态栏文字视图", "等待检测");
+        calculationValue = addStatusRow(card, "小数计算链路", "正在独立检测");
+        sensorValue = addStatusRow(card, "电池传感器", "正在读取");
+        return card;
+    }
+
+    private View buildCurveCard() {
+        LinearLayout card = card();
+        addSectionHeader(card, "耗电曲线", "SystemUI 与应用本地采样合并显示");
+        curveView = new BatteryCurveView(this);
+        curveView.setDark(dark);
+        card.addView(curveView, match(dp(210)));
+        return card;
+    }
+
+    @SuppressWarnings("deprecation")
+    private View buildSettingsCard() {
+        LinearLayout card = card();
+        addSectionHeader(card, "显示设置", "修改后约 10 秒内同步到 SystemUI");
+
+        Switch enabled = addSwitch(card, "启用小数电量", "关闭后保留原系统显示",
                 preferences.getBoolean(ModuleConfig.KEY_ENABLED, true));
-        enabled.setOnCheckedChangeListener((buttonView, checked) -> {
-            preferences.edit().putBoolean(ModuleConfig.KEY_ENABLED, checked).apply();
-            updatePreview();
-        });
+        enabled.setOnCheckedChangeListener((button, checked) -> saveBoolean(
+                ModuleConfig.KEY_ENABLED, checked));
 
-        addLabel(controls, "小数位数");
-        Spinner decimalSpinner = new Spinner(this);
-        String[] decimalLabels = {"0 位（整数）", "1 位", "2 位", "3 位"};
-        decimalSpinner.setAdapter(new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_dropdown_item, decimalLabels));
-        decimalSpinner.setSelection(clamp(preferences.getInt(
-                ModuleConfig.KEY_DECIMALS, ModuleConfig.DEFAULT_DECIMALS), 0, 3));
-        decimalSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
-            preferences.edit().putInt(ModuleConfig.KEY_DECIMALS, position).apply();
-            updatePreview();
-            updateTelemetry();
-        }));
-        controls.addView(decimalSpinner, matchWrap());
+        addSmallLabel(card, "小数位数");
+        LinearLayout decimals = horizontal();
+        for (int i = 0; i <= 3; i++) {
+            final int value = i;
+            Button button = pillButton(i + " 位");
+            button.setOnClickListener(v -> {
+                preferences.edit().putInt(ModuleConfig.KEY_DECIMALS, value).apply();
+                updateSettingControls();
+            });
+            decimalButtons.add(button);
+            decimals.addView(button, weightWrap(1));
+        }
+        card.addView(decimals, matchWrapWithBottom(14));
 
-        Switch showPercent = addSwitch(controls, "显示 % 符号",
-                preferences.getBoolean(ModuleConfig.KEY_SHOW_PERCENT, true));
-        showPercent.setOnCheckedChangeListener((buttonView, checked) -> {
-            preferences.edit().putBoolean(ModuleConfig.KEY_SHOW_PERCENT, checked).apply();
-            updatePreview();
-            updateTelemetry();
-        });
+        LinearLayout fontLine = horizontal();
+        fontLine.setGravity(Gravity.CENTER_VERTICAL);
+        TextView fontLabel = text("字体大小", 16, primaryTextColor, Typeface.NORMAL);
+        fontLine.addView(fontLabel, weightWrap(1));
+        fontScaleValue = text("100%", 14, accentColor, Typeface.BOLD);
+        fontLine.addView(fontScaleValue, wrapWrap());
+        card.addView(fontLine, matchWrap());
 
-        addLabel(controls, "字体样式");
-        Spinner fontSpinner = new Spinner(this);
-        fontSpinner.setAdapter(new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_dropdown_item, FONT_LABELS));
-        fontSpinner.setSelection(indexOfFont(preferences.getString(
-                ModuleConfig.KEY_FONT_STYLE, ModuleConfig.DEFAULT_FONT_STYLE)));
-        fontSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
-            preferences.edit().putString(ModuleConfig.KEY_FONT_STYLE,
-                    FONT_VALUES[clamp(position, 0, FONT_VALUES.length - 1)]).apply();
-            updatePreview();
-        }));
-        controls.addView(fontSpinner, matchWrap());
-
-        int fontScale = clamp(preferences.getInt(ModuleConfig.KEY_FONT_SCALE,
-                ModuleConfig.DEFAULT_FONT_SCALE), 70, 140);
-        fontScaleLabel = addLabel(controls, "字体大小：" + fontScale + "%");
-        SeekBar fontScaleBar = new SeekBar(this);
-        fontScaleBar.setMax(70);
-        fontScaleBar.setProgress(fontScale - 70);
-        fontScaleBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+        SeekBar fontScale = new SeekBar(this);
+        fontScale.setMax(70);
+        fontScale.setProgress(preferences.getInt(ModuleConfig.KEY_FONT_SCALE,
+                ModuleConfig.DEFAULT_FONT_SCALE) - 70);
+        fontScale.setProgressTintList(android.content.res.ColorStateList.valueOf(accentColor));
+        fontScale.setThumbTintList(android.content.res.ColorStateList.valueOf(accentColor));
+        fontScale.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                int value = progress + 70;
-                fontScaleLabel.setText("字体大小：" + value + "%");
-                if (fromUser) updatePreviewWithScale(value);
-            }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-            @Override public void onStopTrackingTouch(SeekBar seekBar) {
-                int value = seekBar.getProgress() + 70;
-                preferences.edit().putInt(ModuleConfig.KEY_FONT_SCALE, value).apply();
+                int scale = progress + 70;
+                fontScaleValue.setText(scale + "%");
+                if (fromUser) preferences.edit().putInt(ModuleConfig.KEY_FONT_SCALE, scale).apply();
                 updatePreview();
             }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
         });
-        controls.addView(fontScaleBar, matchWrap());
+        card.addView(fontScale, matchWrapWithBottom(12));
 
-        preview = text("38.7%", 22, C_TEXT, true);
-        preview.setGravity(Gravity.CENTER);
-        preview.setPadding(dp(10), dp(18), dp(10), dp(18));
-        preview.setBackground(round(18, 0xFFF1F5F1, 0));
-        LinearLayout.LayoutParams previewParams = matchWrap();
-        previewParams.topMargin = dp(10);
-        controls.addView(preview, previewParams);
+        addSmallLabel(card, "字体样式");
+        HorizontalScrollView fontScroll = new HorizontalScrollView(this);
+        fontScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout fontPills = horizontal();
+        String[][] styles = {
+                {"system", "系统"}, {"normal", "常规"}, {"medium", "Medium"},
+                {"bold", "粗体"}, {"monospace", "等宽"}
+        };
+        for (String[] style : styles) {
+            Button button = pillButton(style[1]);
+            button.setTag(style[0]);
+            button.setOnClickListener(v -> {
+                preferences.edit().putString(ModuleConfig.KEY_FONT_STYLE,
+                        String.valueOf(v.getTag())).apply();
+                updateSettingControls();
+            });
+            fontButtons.add(button);
+            fontPills.addView(button, wrapWrapWithEnd(8));
+        }
+        fontScroll.addView(fontPills, wrapWrap());
+        card.addView(fontScroll, matchWrapWithBottom(14));
 
-        LinearLayout compat = card(root, 22, dp(14));
-        addSectionTitle(compat, "兼容与安全");
-        Switch fallback = addSwitch(compat,
-                "启用 TextView 兼容回退 Hook（需重启 SystemUI）",
+        Switch percent = addSwitch(card, "显示 % 符号", "检测到小米独立百分号视图时自动避免重复",
+                preferences.getBoolean(ModuleConfig.KEY_SHOW_PERCENT, true));
+        percent.setOnCheckedChangeListener((button, checked) -> saveBoolean(
+                ModuleConfig.KEY_SHOW_PERCENT, checked));
+
+        Switch fallback = addSwitch(card, "兼容回退 Hook", "仅直接 Hook 失败时开启；需重启 SystemUI",
                 preferences.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, false));
-        fallback.setOnCheckedChangeListener((buttonView, checked) -> {
-            preferences.edit().putBoolean(ModuleConfig.KEY_FALLBACK_HOOK, checked).apply();
-            Toast.makeText(this, "此项需要重启 SystemUI 或手机后生效", Toast.LENGTH_LONG).show();
-        });
-        Switch debug = addSwitch(compat, "详细诊断日志（每分钟一条状态快照）",
+        fallback.setOnCheckedChangeListener((button, checked) -> saveBoolean(
+                ModuleConfig.KEY_FALLBACK_HOOK, checked));
+
+        Switch debug = addSwitch(card, "详细调试日志", "日常建议关闭，诊断卡不依赖此开关",
                 preferences.getBoolean(ModuleConfig.KEY_DEBUG_LOG, false));
-        debug.setOnCheckedChangeListener((buttonView, checked) ->
-                preferences.edit().putBoolean(ModuleConfig.KEY_DEBUG_LOG, checked).apply());
-        TextView safety = text("直接 Hook 已修复 com.miui.systemui 类层级跳过问题，并补充 statusbar.phone 等候选类。若看到“模块激活”正常但“Hook 状态”异常，优先点重启 SystemUI，再打开详细诊断日志。", 13, C_MUTED, false);
-        safety.setPadding(0, dp(10), 0, 0);
-        compat.addView(safety, matchWrap());
+        debug.setOnCheckedChangeListener((button, checked) -> saveBoolean(
+                ModuleConfig.KEY_DEBUG_LOG, checked));
 
-        LinearLayout logs = card(root, 22, dp(14));
-        addSectionTitle(logs, "诊断日志");
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        refreshLogButton = actionButton("刷新诊断");
-        refreshLogButton.setOnClickListener(v -> loadLogs());
-        buttons.addView(refreshLogButton, weightWrap(1));
-        Button copyButton = actionButton("复制");
-        copyButton.setOnClickListener(v -> copyLogs());
-        buttons.addView(copyButton, weightWrap(1));
-        Button clearButton = actionButton("清空");
-        clearButton.setOnClickListener(v -> logView.setText(""));
-        buttons.addView(clearButton, weightWrap(1));
-        logs.addView(buttons, matchWrap());
-
-        Button restartSystemUiButton = actionButton("重启 SystemUI 使 Hook 重新加载");
-        restartSystemUiButton.setOnClickListener(v -> confirmRestartSystemUi());
-        LinearLayout.LayoutParams restartParams = matchWrap();
-        restartParams.topMargin = dp(8);
-        logs.addView(restartSystemUiButton, restartParams);
-
-        logView = text("诊断输出会先给出结论，再显示过滤后的 DecimalBattery / DBX 日志。首次读取可能出现 Magisk 授权弹窗。", 12, C_TEXT, false);
-        logView.setTypeface(Typeface.MONOSPACE);
-        logView.setTextIsSelectable(true);
-        logView.setPadding(dp(12), dp(12), dp(12), dp(12));
-        logView.setBackground(round(18, 0xFFF4F7F4, C_LINE));
-        LinearLayout.LayoutParams logParams = new LinearLayout.LayoutParams(-1, dp(360));
-        logParams.topMargin = dp(10);
-        logs.addView(logView, logParams);
-
-        TextView help = text("使用顺序：在 LSPosed 中启用模块，作用域勾选 SystemUI 和本模块自身，打开本应用确认“模块激活”为绿色，然后重启 SystemUI。状态栏系统电量百分比仍需开启。", 13, C_MUTED, false);
-        help.setPadding(dp(4), dp(12), dp(4), dp(0));
-        root.addView(help, matchWrap());
-
-        return scrollView;
+        previewValue = text("38.7%", 27, primaryTextColor, Typeface.BOLD);
+        previewValue.setGravity(Gravity.CENTER);
+        previewValue.setPadding(dp(12), dp(18), dp(12), dp(18));
+        previewValue.setBackground(round(cardSecondaryColor, 18));
+        card.addView(previewValue, matchWrap());
+        return card;
     }
 
-    private void updateActivationCards(String diagnostics) {
-        setStatus(activationStatus, "模块激活", isModuleActive()
-                ? "LSPosed 已 Hook 本应用" : "未确认，请勾选本模块自身作用域并重启应用", isModuleActive() ? C_GREEN : C_ORANGE);
-        boolean prefsOk = ModuleConfig.wasWorldReadableOpenSuccessful();
-        setStatus(prefsStatus, "配置共享", prefsOk ? "可被 XSharedPreferences 读取" : "未进入 LSPosed 共享模式", prefsOk ? C_GREEN : C_ORANGE);
+    private View buildActionsCard() {
+        LinearLayout card = card();
+        addSectionHeader(card, "工具", "安全操作与精简记录");
 
-        if (diagnostics == null) {
-            setStatus(hookStatus, "Hook 状态", "等待刷新诊断", C_ORANGE);
-            return;
-        }
-        boolean entry = diagnostics.contains("entry loaded");
-        boolean ready = diagnostics.contains("hooks ready");
-        boolean target = diagnostics.contains("target registered");
-        if (target) {
-            setStatus(hookStatus, "Hook 状态", "已命中电量 TextView", C_GREEN);
-        } else if (ready) {
-            setStatus(hookStatus, "Hook 状态", "Hook 已安装，尚未注册目标视图", C_ORANGE);
-        } else if (entry) {
-            setStatus(hookStatus, "Hook 状态", "SystemUI 已加载入口，但 Hook 未 ready", C_RED);
+        Button restart = primaryButton("重启系统界面并重新加载 Hook");
+        restart.setOnClickListener(v -> restartSystemUi());
+        card.addView(restart, match(dp(50)));
+
+        LinearLayout row = horizontal();
+        row.setPadding(0, dp(10), 0, 0);
+        Button refresh = secondaryButton("立即诊断");
+        refresh.setOnClickListener(v -> requestLocalProbe(true));
+        Button events = secondaryButton("查看事件");
+        events.setOnClickListener(v -> showEvents());
+        row.addView(refresh, weightMatch(1));
+        LinearLayout.LayoutParams second = weightMatch(1);
+        second.leftMargin = dp(10);
+        row.addView(events, second);
+        card.addView(row, match(dp(48)));
+
+        Button raw = textButton("查看最近 200 条 DBX 原始日志");
+        raw.setOnClickListener(v -> showRawLogs());
+        card.addView(raw, match(dp(46)));
+        return card;
+    }
+
+    private void refreshDashboard() {
+        DiagnosticStore.Snapshot snapshot = DiagnosticStore.read(this);
+        long now = System.currentTimeMillis();
+        boolean fresh = snapshot.heartbeatFresh(now);
+        double displayValue = Double.NaN;
+        String source;
+
+        if (fresh && !Double.isNaN(snapshot.estimated)) {
+            displayValue = snapshot.estimated;
+            source = "SystemUI Hook 实时估算";
+        } else if (localProbe.usable()) {
+            displayValue = localEstimator.estimate(localProbe.level, localProbe.counter,
+                    localProbe.full, localProbe.status);
+            source = "应用本地独立估算（用于排查）";
         } else {
-            setStatus(hookStatus, "Hook 状态", "没有 SystemUI 入口日志", C_RED);
+            source = "尚无有效电量采样";
         }
-    }
 
-    private void updateTelemetry() {
-        BatterySample sample = BatterySample.read(this);
-        ModuleConfig.RuntimeConfig config = ModuleConfig.from(preferences);
-        double decimal = sample.estimateDecimal();
-        String suffix = config.showPercentSymbol ? "%" : "";
-        if (Double.isNaN(decimal)) {
-            decimalValue.setText("--.-" + suffix);
-        } else if (config.decimals <= 0) {
-            decimalValue.setText(String.format(Locale.getDefault(), "%.0f%s", decimal, suffix));
+        int decimals = preferences.getInt(ModuleConfig.KEY_DECIMALS,
+                ModuleConfig.DEFAULT_DECIMALS);
+        boolean showPercent = preferences.getBoolean(ModuleConfig.KEY_SHOW_PERCENT, true);
+        if (Double.isNaN(displayValue)) {
+            heroValue.setText("—");
+            levelProgress.setProgress(0);
         } else {
-            String pattern = "%" + "." + config.decimals + "f%s";
-            decimalValue.setText(String.format(Locale.getDefault(), pattern, decimal, suffix));
+            heroValue.setText(String.format(Locale.getDefault(), "%."
+                    + decimals + "f%s", displayValue, showPercent ? "%" : ""));
+            levelProgress.setProgress((int) Math.round(displayValue * 10));
         }
-        sensorDetails.setText(sample.describe());
-        diagnosticSummary.setText(sample.explain());
+        heroSource.setText(source);
 
-        if (!Double.isNaN(decimal)) {
-            history.add(new BatteryPoint(System.currentTimeMillis(), (float) decimal));
-            while (history.size() > 72) history.remove(0);
-            chartView.setPoints(history);
+        if (fresh) {
+            styleChip(moduleChip, "LSPosed 已启用", successColor);
+        } else {
+            styleChip(moduleChip, "未收到 LSPosed 心跳", errorColor);
         }
+        if (fresh && snapshot.stage >= StatusContract.STAGE_APPLIED
+                && !snapshot.runtimeDisabled) {
+            styleChip(hookChip, "Hook 正常", successColor);
+        } else if (fresh && snapshot.stage >= StatusContract.STAGE_HOOK_INSTALLED) {
+            styleChip(hookChip, "Hook 已装，等待视图", warningColor);
+        } else {
+            styleChip(hookChip, "Hook 未完成", errorColor);
+        }
+
+        stageValue.setText(fresh
+                ? StatusContract.stageName(snapshot.stage) + " · " + relativeTime(snapshot.timestamp)
+                : "无心跳（模块/作用域/重启三选一未完成）");
+        String classMethod = joinNonEmpty(snapshot.hookClass, snapshot.hookMethod, " # ");
+        classValue.setText(classMethod.isEmpty() ? "尚未命中" : classMethod);
+        targetValue.setText(snapshot.targetCount > 0
+                ? snapshot.targetCount + " 个目标 · 最近写入 "
+                        + emptyAs(snapshot.lastApplied, "等待刷新")
+                : "未找到电量 TextView");
+
+        String hookCalculation = snapshot.sysfsReadable && !Double.isNaN(snapshot.estimated)
+                ? String.format(Locale.getDefault(), "SystemUI %.3f%%", snapshot.estimated)
+                : "SystemUI 未产出有效计算";
+        String localCalculation = localProbe.usable()
+                ? String.format(Locale.getDefault(), "；本地 %.3f%%（原始比值 %.3f%%）",
+                        localEstimator.estimate(localProbe.level, localProbe.counter,
+                                localProbe.full, localProbe.status), localProbe.rawRatio())
+                : "；本地读取失败";
+        calculationValue.setText(hookCalculation + localCalculation);
+
+        if (localProbe.usable()) {
+            sensorValue.setText(String.format(Locale.getDefault(),
+                    "capacity=%d · counter=%d · full=%d · %s%s",
+                    localProbe.level, localProbe.counter, localProbe.full, localProbe.status,
+                    localProbe.usedRoot ? " · Root" : " · 直接读取"));
+        } else {
+            sensorValue.setText("不可读：" + emptyAs(localProbe.error, "未知原因"));
+        }
+
+        conclusionText.setText(buildConclusion(snapshot, fresh));
+        int conclusionColor = diagnosisColor(snapshot, fresh);
+        conclusionText.setTextColor(conclusionColor);
+        conclusionText.setBackground(round(withAlpha(conclusionColor, dark ? 35 : 24), 16));
+
+        curveView.setSamples(DiagnosticStore.samples(this));
+        updatePreview();
     }
 
-    private void loadLogs() {
-        refreshLogButton.setEnabled(false);
-        logView.setText("正在读取诊断……");
+    private String buildConclusion(DiagnosticStore.Snapshot snapshot, boolean fresh) {
+        if (!fresh) {
+            if (localProbe.usable()) {
+                return "计算链路正常，但没有 SystemUI 心跳：请在 LSPosed 启用模块、只勾选系统界面 com.android.systemui，然后重启系统界面。";
+            }
+            return "模块心跳和本地电量读取都不可用：先检查 LSPosed 作用域，再授予本应用 Root 读取权限。";
+        }
+        if (snapshot.runtimeDisabled) {
+            return "模块已被安全熔断，SystemUI 保持原状。原因："
+                    + emptyAs(snapshot.lastError, "连续异常或回调过慢");
+        }
+        if (snapshot.stage == StatusContract.STAGE_LOADED) {
+            return "LSPosed 已正确加载，但没有找到小米电池类：可能是当前 HyperOS 版本更改了类名。";
+        }
+        if (snapshot.stage == StatusContract.STAGE_CLASS_FOUND) {
+            return "已找到电池类，但刷新方法未 Hook：重点检查 updateAll$1 是否被混淆或改名。";
+        }
+        if (snapshot.stage == StatusContract.STAGE_HOOK_INSTALLED) {
+            return "类和方法 Hook 成功，但还没拿到电量 TextView：尝试展开状态栏或开启兼容回退后重启 SystemUI。";
+        }
+        if (!snapshot.sysfsReadable || Double.isNaN(snapshot.estimated)) {
+            return "Hook 已命中视图，但 SystemUI 无法读取 charge_counter/charge_full，当前会安全回退整数电量。";
+        }
+        if (snapshot.stage >= StatusContract.STAGE_APPLIED) {
+            return "运行正常：" + emptyAs(snapshot.lastApplied, "小数电量已写入状态栏")
+                    + "，目标 " + snapshot.targetCount + " 个。";
+        }
+        return "诊断链路已建立，等待下一次 SystemUI 电量刷新。";
+    }
+
+    private int diagnosisColor(DiagnosticStore.Snapshot snapshot, boolean fresh) {
+        if (!fresh || snapshot.runtimeDisabled) return errorColor;
+        if (snapshot.stage >= StatusContract.STAGE_APPLIED && snapshot.sysfsReadable) {
+            return successColor;
+        }
+        return warningColor;
+    }
+
+    private void requestLocalProbe(boolean userInitiated) {
+        if (!probeInFlight.compareAndSet(false, true)) return;
+        lastProbeTime = System.currentTimeMillis();
         executor.execute(() -> {
-            String raw = runRootLogCommand();
-            String summary = summarizeDiagnostics(raw);
-            String output = summary + "\n\n" + (TextUtils.isEmpty(raw) ? "没有读取到日志。" : raw);
-            runOnUiThread(() -> {
-                refreshLogButton.setEnabled(true);
-                updateActivationCards(raw);
-                logView.setText(output);
+            BatteryProbe.Result result = BatteryProbe.read();
+            double estimated = Double.NaN;
+            if (result.usable()) {
+                estimated = localEstimator.estimate(result.level, result.counter,
+                        result.full, result.status);
+                DiagnosticStore.appendLocalSample(this, System.currentTimeMillis(),
+                        estimated, result.level, result.counter, result.status);
+            }
+            localProbe = result;
+            probeInFlight.set(false);
+            mainHandler.post(() -> {
+                refreshDashboard();
+                if (userInitiated) {
+                    Toast.makeText(this, result.usable()
+                            ? "诊断数据已刷新" : "电池节点读取失败：" + result.error,
+                            Toast.LENGTH_SHORT).show();
+                }
             });
         });
     }
 
-    private String summarizeDiagnostics(String log) {
-        BatterySample sample = BatterySample.read(this);
-        boolean entry = log != null && log.contains("entry loaded");
-        boolean ready = log != null && log.contains("hooks ready");
-        boolean target = log != null && log.contains("target registered");
-        boolean prefsReadable = log != null && (log.contains(ModuleConfig.PREFS_NAME + ".xml")
-                || log.contains("Preferences loaded"));
-        StringBuilder sb = new StringBuilder();
-        sb.append("=== 结论 ===\n");
-        sb.append("模块激活自检：").append(isModuleActive() ? "通过" : "未通过").append('\n');
-        sb.append("SystemUI 入口：").append(entry ? "已加载" : "未看到 entry loaded").append('\n');
-        sb.append("Hook 安装：").append(ready ? "已 ready" : "未确认").append('\n');
-        sb.append("目标 TextView：").append(target ? "已注册" : "未注册").append('\n');
-        sb.append("配置共享：").append(prefsReadable || ModuleConfig.wasWorldReadableOpenSuccessful() ? "正常/疑似正常" : "未确认").append('\n');
-        sb.append("小数计算：").append(sample.calculable() ? "可计算，" + sample.describe() : "不可计算，" + sample.describe()).append('\n');
-        sb.append("判断：").append(makeVerdict(entry, ready, target, sample));
-        return sb.toString();
+    private void restartSystemUi() {
+        Toast.makeText(this, "正在重启系统界面，状态栏会短暂消失",
+                Toast.LENGTH_LONG).show();
+        executor.execute(() -> {
+            int code = runRootCommand("pkill -TERM -f com.android.systemui 2>/dev/null "
+                    + "|| killall com.android.systemui 2>/dev/null");
+            mainHandler.post(() -> Toast.makeText(this,
+                    code == 0 ? "重启命令已执行，请等待心跳恢复"
+                            : "重启失败，请确认 Magisk Root 授权",
+                    Toast.LENGTH_LONG).show());
+        });
     }
 
-    private String makeVerdict(boolean entry, boolean ready, boolean target, BatterySample sample) {
-        if (!isModuleActive()) return "LSPosed 没有 Hook 到本应用，优先检查模块是否启用以及是否勾选本模块自身作用域。";
-        if (!entry) return "SystemUI 没有加载模块，优先检查 SystemUI 作用域并重启 SystemUI。";
-        if (!ready) return "模块入口进入了，但候选类或方法 Hook 失败，请开启详细诊断日志后重启 SystemUI。";
-        if (!target) return "Hook 已安装但没有找到电量文字视图，请确认系统电量百分比已开启，必要时启用兼容回退。";
-        if (!sample.calculable()) return "Hook 命中了，但本机传感器无法提供 charge_counter/full，只能显示整数或近似值。";
-        return "链路完整：Hook 命中且小数计算可用。";
+    private void showEvents() {
+        DiagnosticStore.Snapshot snapshot = DiagnosticStore.read(this);
+        String events = snapshot.events;
+        if (TextUtils.isEmpty(events)) events = "暂无事件。重启 SystemUI 后会依次记录载入、Hook、视图和写入状态。";
+        String[] lines = events.split("\\n");
+        StringBuilder reversed = new StringBuilder();
+        DateFormat format = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM);
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String[] parts = lines[i].split("\\t", 2);
+            if (parts.length == 2) {
+                try {
+                    reversed.append(format.format(new Date(Long.parseLong(parts[0]))))
+                            .append("  ").append(parts[1]).append('\n');
+                } catch (NumberFormatException ignored) {
+                    reversed.append(lines[i]).append('\n');
+                }
+            }
+        }
+        showTextDialog("诊断事件（最新在前）", reversed.toString(), true,
+                () -> {
+                    DiagnosticStore.clearEvents(this);
+                    Toast.makeText(this, "事件已清空", Toast.LENGTH_SHORT).show();
+                });
     }
 
-    private String runRootLogCommand() {
-        String script = "echo '=== DecimalBattery diagnostic ==='; "
-                + "date; id; "
-                + "echo '-- package --'; pm path " + ModuleConfig.MODULE_PACKAGE + " 2>&1; "
-                + "echo '-- process --'; echo systemui_pid=$(pidof com.android.systemui); "
-                + "echo '-- preferences --'; "
-                + "for f in /data/user/0/" + ModuleConfig.MODULE_PACKAGE + "/shared_prefs/"
-                + ModuleConfig.PREFS_NAME + ".xml /data/user_de/0/" + ModuleConfig.MODULE_PACKAGE
-                + "/shared_prefs/" + ModuleConfig.PREFS_NAME + ".xml; do "
-                + "[ -e \"$f\" ] || continue; ls -lZ \"$f\" 2>/dev/null; sed -n '1,80p' \"$f\" 2>/dev/null; done; "
-                + "echo '-- battery sysfs --'; "
-                + "for f in capacity charge_counter charge_full charge_full_design status current_now voltage_now temp; do "
-                + "p=/sys/class/power_supply/battery/$f; [ -e \"$p\" ] && echo $f=$(cat \"$p\" 2>/dev/null); done; "
-                + "echo '-- DecimalBattery hook logs --'; "
-                + "{ logcat -d -v threadtime 2>/dev/null; "
-                + "for d in /data/adb/lspd/log /data/adb/lspd/log/verbose; do "
-                + "[ -d \"$d\" ] || continue; for f in $(ls -1t \"$d\"/*.log 2>/dev/null | head -n 8); do tail -n 1600 \"$f\" 2>/dev/null; done; done; } "
-                + "| grep -Ei 'DecimalBattery|\\[DBX' | tail -n 700";
+    private void showRawLogs() {
+        Toast.makeText(this, "正在读取 DBX 日志", Toast.LENGTH_SHORT).show();
+        executor.execute(() -> {
+            String output = runRootOutput("logcat -d -v time -t 3000 2>/dev/null "
+                    + "| grep -F '[DBX' | tail -n 200");
+            if (TextUtils.isEmpty(output)) {
+                output = "没有找到 [DBX] 日志。优先查看首页诊断卡；无心跳通常代表模块未启用、作用域未勾选或 SystemUI 尚未重启。";
+            }
+            String finalOutput = output;
+            mainHandler.post(() -> showTextDialog("最近 200 条 DBX 日志",
+                    finalOutput, false, null));
+        });
+    }
 
+    private void showTextDialog(String title, String content, boolean canClear,
+                                Runnable clearAction) {
+        TextView view = text(content, 12, primaryTextColor, Typeface.NORMAL);
+        view.setTypeface(Typeface.MONOSPACE);
+        view.setTextIsSelectable(true);
+        view.setPadding(dp(18), dp(12), dp(18), dp(12));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(view, matchWrap());
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(scroll)
+                .setPositiveButton("复制", (dialog, which) -> copy(content))
+                .setNegativeButton("关闭", null);
+        if (canClear) builder.setNeutralButton("清空", (dialog, which) -> {
+            if (clearAction != null) clearAction.run();
+        });
+        builder.show();
+    }
+
+    private void copy(String text) {
+        ClipboardManager manager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (manager != null) manager.setPrimaryClip(ClipData.newPlainText("DecimalBattery", text));
+        Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+    }
+
+    private int runRootCommand(String command) {
         Process process = null;
         try {
-            process = new ProcessBuilder("su", "-c", script)
-                    .redirectErrorStream(true)
-                    .start();
-            final Process runningProcess = process;
-            List<String> lines = java.util.Collections.synchronizedList(new ArrayList<>());
-            Thread readerThread = new Thread(() -> {
-                try (BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(runningProcess.getInputStream()))) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        if (lines.size() < 1_200) lines.add(line);
-                    }
-                } catch (Throwable ignored) {}
-            }, "DecimalBattery-LogReader");
-            readerThread.setDaemon(true);
-            readerThread.start();
-
-            boolean finished = process.waitFor(12, TimeUnit.SECONDS);
-            if (!finished) {
+            process = new ProcessBuilder("su", "-c", command).redirectErrorStream(true).start();
+            if (!process.waitFor(8, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
-                readerThread.join(500);
-                return "读取超时。请检查 Magisk 是否已向本应用授予 Root 权限。";
+                return -1;
             }
-            readerThread.join(1_000);
-
-            String settingsHeader = "DecimalBattery UI settings: "
-                    + ModuleConfig.from(preferences).toString();
-            if (process.exitValue() != 0 && lines.isEmpty()) {
-                return settingsHeader + "\n读取失败，退出码=" + process.exitValue()
-                        + "。请在 Magisk 中允许本应用获取 Root 权限。";
-            }
-            return settingsHeader + "\n" + TextUtils.join("\n", lines);
-        } catch (Throwable t) {
-            return "读取失败：" + t.getClass().getSimpleName()
-                    + (t.getMessage() == null ? "" : " - " + t.getMessage());
+            return process.exitValue();
+        } catch (Throwable ignored) {
+            return -1;
         } finally {
             if (process != null) process.destroy();
         }
     }
 
-    private void confirmRestartSystemUi() {
-        new AlertDialog.Builder(this)
-                .setTitle("重启 SystemUI")
-                .setMessage("状态栏和控制中心会短暂消失并自动恢复。该操作不会重启手机。")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("继续", (dialog, which) -> restartSystemUi())
-                .show();
-    }
-
-    private void restartSystemUi() {
-        Toast.makeText(this, "正在重启 SystemUI……", Toast.LENGTH_SHORT).show();
-        executor.execute(() -> {
-            String result;
-            try {
-                Process process = new ProcessBuilder("su", "-c",
-                        "killall com.android.systemui 2>/dev/null || pkill -f '^com.android.systemui$' 2>/dev/null")
-                        .redirectErrorStream(true)
-                        .start();
-                boolean finished = process.waitFor(6, TimeUnit.SECONDS);
-                if (!finished) {
-                    process.destroyForcibly();
-                    result = "重启命令超时，请直接重启手机";
-                } else {
-                    result = "SystemUI 重启命令已执行，请等待状态栏恢复";
-                }
-            } catch (Throwable t) {
-                result = "执行失败：" + t.getClass().getSimpleName();
+    private String runRootOutput(String command) {
+        Process process = null;
+        try {
+            process = new ProcessBuilder("su", "-c", command).redirectErrorStream(true).start();
+            StringBuilder output = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                String line;
+                while ((line = reader.readLine()) != null) output.append(line).append('\n');
             }
-            String finalResult = result;
-            runOnUiThread(() -> Toast.makeText(this, finalResult, Toast.LENGTH_LONG).show());
-        });
+            if (!process.waitFor(8, TimeUnit.SECONDS)) process.destroyForcibly();
+            return output.toString().trim();
+        } catch (Throwable t) {
+            return "读取失败：" + t.getClass().getSimpleName() + " · " + t.getMessage();
+        } finally {
+            if (process != null) process.destroy();
+        }
     }
 
-    private void copyLogs() {
-        CharSequence text = logView.getText();
-        if (TextUtils.isEmpty(text)) {
-            Toast.makeText(this, "当前没有日志内容", Toast.LENGTH_SHORT).show();
-            return;
+    private void saveBoolean(String key, boolean value) {
+        preferences.edit().putBoolean(key, value).apply();
+        updateSettingControls();
+    }
+
+    private void updateSettingControls() {
+        int selectedDecimals = preferences.getInt(ModuleConfig.KEY_DECIMALS,
+                ModuleConfig.DEFAULT_DECIMALS);
+        for (int i = 0; i < decimalButtons.size(); i++) {
+            stylePill(decimalButtons.get(i), i == selectedDecimals);
         }
-        ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        clipboard.setPrimaryClip(ClipData.newPlainText("DecimalBattery logs", text));
-        Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show();
+        String selectedFont = preferences.getString(ModuleConfig.KEY_FONT_STYLE,
+                ModuleConfig.DEFAULT_FONT_STYLE);
+        for (Button button : fontButtons) {
+            stylePill(button, String.valueOf(button.getTag()).equals(selectedFont));
+        }
+        if (fontScaleValue != null) {
+            fontScaleValue.setText(preferences.getInt(ModuleConfig.KEY_FONT_SCALE,
+                    ModuleConfig.DEFAULT_FONT_SCALE) + "%");
+        }
+        updatePreview();
     }
 
     private void updatePreview() {
-        int scale = clamp(preferences.getInt(ModuleConfig.KEY_FONT_SCALE,
-                ModuleConfig.DEFAULT_FONT_SCALE), 70, 140);
-        updatePreviewWithScale(scale);
-    }
-
-    private void updatePreviewWithScale(int scale) {
-        if (preview == null) return;
-        int decimals = clamp(preferences.getInt(ModuleConfig.KEY_DECIMALS,
-                ModuleConfig.DEFAULT_DECIMALS), 0, 3);
-        boolean showPercent = preferences.getBoolean(ModuleConfig.KEY_SHOW_PERCENT, true);
-        String suffix = showPercent ? "%" : "";
-        preview.setText(decimals == 0
-                ? "38" + suffix
-                : String.format(Locale.getDefault(), "%." + decimals + "f%s", 38.7, suffix));
-        preview.setTextSize(22f * scale / 100f);
-        applyPreviewTypeface(preferences.getString(ModuleConfig.KEY_FONT_STYLE,
-                ModuleConfig.DEFAULT_FONT_STYLE));
-    }
-
-    private void applyPreviewTypeface(String style) {
+        if (previewValue == null || preferences == null) return;
+        int decimals = preferences.getInt(ModuleConfig.KEY_DECIMALS,
+                ModuleConfig.DEFAULT_DECIMALS);
+        boolean percent = preferences.getBoolean(ModuleConfig.KEY_SHOW_PERCENT, true);
+        previewValue.setText(String.format(Locale.getDefault(), "%."
+                + decimals + "f%s", 38.742, percent ? "%" : ""));
+        int scale = preferences.getInt(ModuleConfig.KEY_FONT_SCALE,
+                ModuleConfig.DEFAULT_FONT_SCALE);
+        previewValue.setTextSize(TypedValue.COMPLEX_UNIT_SP, 27f * scale / 100f);
+        String style = preferences.getString(ModuleConfig.KEY_FONT_STYLE,
+                ModuleConfig.DEFAULT_FONT_STYLE);
         switch (style == null ? "system" : style) {
-            case "normal": preview.setTypeface(Typeface.DEFAULT, Typeface.NORMAL); break;
-            case "medium": preview.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL)); break;
-            case "bold": preview.setTypeface(Typeface.DEFAULT, Typeface.BOLD); break;
-            case "monospace": preview.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL); break;
-            case "system":
-            default: preview.setTypeface(Typeface.DEFAULT); break;
+            case "normal": previewValue.setTypeface(Typeface.DEFAULT, Typeface.NORMAL); break;
+            case "medium": previewValue.setTypeface(Typeface.create("sans-serif-medium",
+                    Typeface.NORMAL)); break;
+            case "bold": previewValue.setTypeface(Typeface.DEFAULT, Typeface.BOLD); break;
+            case "monospace": previewValue.setTypeface(Typeface.MONOSPACE); break;
+            default: previewValue.setTypeface(Typeface.DEFAULT); break;
         }
     }
 
-    private LinearLayout card(LinearLayout root, int radiusDp, int paddingPx) {
-        LinearLayout view = new LinearLayout(this);
-        view.setOrientation(LinearLayout.VERTICAL);
-        view.setPadding(paddingPx, paddingPx, paddingPx, paddingPx);
-        view.setBackground(round(radiusDp, C_CARD, C_LINE));
-        LinearLayout.LayoutParams params = matchWrap();
-        params.topMargin = dp(12);
-        root.addView(view, params);
+    private TextView addStatusRow(LinearLayout card, String label, String initial) {
+        LinearLayout row = horizontal();
+        row.setGravity(Gravity.TOP);
+        row.setPadding(0, dp(11), 0, dp(11));
+        TextView name = text(label, 14, secondaryTextColor, Typeface.NORMAL);
+        row.addView(name, fixed(dp(118), ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView value = text(initial, 14, primaryTextColor, Typeface.NORMAL);
+        value.setGravity(Gravity.END);
+        row.addView(value, weightWrap(1));
+        card.addView(row, matchWrap());
+        View divider = new View(this);
+        divider.setBackgroundColor(dividerColor);
+        LinearLayout.LayoutParams dp = match(1);
+        dp.leftMargin = dp(118);
+        card.addView(divider, dp);
+        return value;
+    }
+
+    private Switch addSwitch(LinearLayout card, String title, String subtitle, boolean checked) {
+        LinearLayout row = horizontal();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(11), 0, dp(11));
+        LinearLayout labels = vertical();
+        labels.addView(text(title, 16, primaryTextColor, Typeface.NORMAL), matchWrap());
+        TextView sub = text(subtitle, 12, secondaryTextColor, Typeface.NORMAL);
+        sub.setPadding(0, dp(2), dp(8), 0);
+        labels.addView(sub, matchWrap());
+        row.addView(labels, weightWrap(1));
+        Switch toggle = new Switch(this);
+        toggle.setChecked(checked);
+        toggle.setButtonTintList(null);
+        row.addView(toggle, wrapWrap());
+        card.addView(row, matchWrap());
+        return toggle;
+    }
+
+    private void addSectionHeader(LinearLayout card, String title, String subtitle) {
+        TextView heading = text(title, 20, primaryTextColor, Typeface.BOLD);
+        card.addView(heading, matchWrap());
+        TextView sub = text(subtitle, 12, secondaryTextColor, Typeface.NORMAL);
+        sub.setPadding(0, dp(2), 0, dp(12));
+        card.addView(sub, matchWrap());
+    }
+
+    private void addSmallLabel(LinearLayout card, String label) {
+        TextView view = text(label, 13, secondaryTextColor, Typeface.BOLD);
+        view.setPadding(0, dp(10), 0, dp(8));
+        card.addView(view, matchWrap());
+    }
+
+    private LinearLayout card() {
+        LinearLayout card = vertical();
+        card.setPadding(dp(18), dp(18), dp(18), dp(18));
+        card.setBackground(round(cardColor, 24));
+        card.setElevation(dp(1));
+        return card;
+    }
+
+    private LinearLayout vertical() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
+
+    private LinearLayout horizontal() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.HORIZONTAL);
+        return layout;
+    }
+
+    private TextView text(String value, float sp, int color, int style) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        view.setTextColor(color);
+        view.setTypeface(Typeface.create("sans-serif", style));
+        view.setLineSpacing(0, 1.08f);
         return view;
     }
 
-    private TextView statusPill(LinearLayout root, String label, int color) {
-        TextView view = text(label, 13, C_TEXT, true);
-        view.setPadding(dp(12), dp(9), dp(12), dp(9));
-        view.setBackground(round(16, tint(color), 0));
-        LinearLayout.LayoutParams params = matchWrap();
-        params.topMargin = dp(6);
-        root.addView(view, params);
+    private TextView chip(String value, int color, int background) {
+        TextView view = text(value, 12, color, Typeface.BOLD);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(dp(11), dp(7), dp(11), dp(7));
+        view.setBackground(round(background, 50));
         return view;
     }
 
-    private void setStatus(TextView view, String label, String value, int color) {
-        view.setText(label + "  ·  " + value);
-        view.setTextColor(color == C_RED ? C_RED : C_TEXT);
-        view.setBackground(round(16, tint(color), 0));
+    private void styleChip(TextView chip, String value, int color) {
+        chip.setText(value);
+        chip.setTextColor(color);
+        chip.setBackground(round(withAlpha(color, dark ? 40 : 25), 50));
     }
 
-    private Switch addSwitch(LinearLayout root, String text, boolean checked) {
-        Switch view = new Switch(this);
-        view.setText(text);
-        view.setTextColor(C_TEXT);
-        view.setTextSize(15);
-        view.setChecked(checked);
-        view.setPadding(0, dp(8), 0, dp(8));
-        root.addView(view, matchWrap());
-        return view;
-    }
-
-    private TextView addLabel(LinearLayout root, String text) {
-        TextView view = text(text, 14, C_MUTED, false);
-        view.setPadding(0, dp(10), 0, dp(4));
-        root.addView(view, matchWrap());
-        return view;
-    }
-
-    private void addSectionTitle(LinearLayout root, String text) {
-        TextView view = text(text, 18, C_TEXT, true);
-        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        view.setPadding(0, 0, 0, dp(8));
-        root.addView(view, matchWrap());
-    }
-
-    private Button actionButton(String text) {
+    private Button pillButton(String value) {
         Button button = new Button(this);
-        button.setText(text);
-        button.setTextColor(C_TEXT);
+        button.setText(value);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         button.setAllCaps(false);
-        button.setBackground(round(16, 0xFFEAF1EA, 0));
+        button.setMinHeight(0);
+        button.setMinimumHeight(0);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setPadding(dp(10), dp(8), dp(10), dp(8));
+        stylePill(button, false);
         return button;
     }
 
-    private TextView text(String value, int sp, int color, boolean bold) {
-        TextView view = new TextView(this);
-        view.setText(value);
-        view.setTextSize(sp);
-        view.setTextColor(color);
-        if (bold) view.setTypeface(Typeface.DEFAULT_BOLD);
-        view.setLineSpacing(dp(1), 1.0f);
-        return view;
+    private void stylePill(Button button, boolean selected) {
+        button.setTextColor(selected ? Color.WHITE : primaryTextColor);
+        button.setTypeface(Typeface.DEFAULT, selected ? Typeface.BOLD : Typeface.NORMAL);
+        button.setBackground(round(selected ? accentColor : cardSecondaryColor, 18));
     }
 
-    private GradientDrawable round(int radiusDp, int color, int strokeColor) {
+    private Button primaryButton(String value) {
+        Button button = new Button(this);
+        button.setText(value);
+        button.setTextColor(Color.WHITE);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        button.setAllCaps(false);
+        button.setBackground(round(accentColor, 17));
+        return button;
+    }
+
+    private Button secondaryButton(String value) {
+        Button button = new Button(this);
+        button.setText(value);
+        button.setTextColor(primaryTextColor);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        button.setAllCaps(false);
+        button.setBackground(round(cardSecondaryColor, 16));
+        return button;
+    }
+
+    private Button textButton(String value) {
+        Button button = new Button(this);
+        button.setText(value);
+        button.setTextColor(accentColor);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        button.setAllCaps(false);
+        button.setBackgroundColor(Color.TRANSPARENT);
+        return button;
+    }
+
+    private GradientDrawable round(int color, float radiusDp) {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setColor(color);
         drawable.setCornerRadius(dp(radiusDp));
-        if (strokeColor != 0) drawable.setStroke(dp(1), strokeColor);
         return drawable;
     }
 
-    private static int tint(int color) {
-        return Color.argb(28, Color.red(color), Color.green(color), Color.blue(color));
+    private int withAlpha(int color, int alpha) {
+        return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color));
     }
 
-    private int indexOfFont(String value) {
-        for (int i = 0; i < FONT_VALUES.length; i++) {
-            if (FONT_VALUES[i].equals(value)) return i;
-        }
-        return 0;
+    private String relativeTime(long timestamp) {
+        long seconds = Math.max(0, (System.currentTimeMillis() - timestamp) / 1000);
+        if (seconds < 5) return "刚刚";
+        if (seconds < 60) return seconds + " 秒前";
+        return (seconds / 60) + " 分钟前";
     }
 
-    private int dp(int value) {
+    private String joinNonEmpty(String first, String second, String separator) {
+        boolean a = !TextUtils.isEmpty(first);
+        boolean b = !TextUtils.isEmpty(second);
+        if (a && b) return first + separator + second;
+        if (a) return first;
+        return b ? second : "";
+    }
+
+    private String emptyAs(String value, String fallback) {
+        return TextUtils.isEmpty(value) ? fallback : value;
+    }
+
+    private int dp(float value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private static int clamp(int value, int min, int max) {
-        return Math.max(min, Math.min(max, value));
+    private LinearLayout.LayoutParams matchWrap() {
+        return new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 
-    private static LinearLayout.LayoutParams matchWrap() {
-        return new LinearLayout.LayoutParams(-1, -2);
+    private LinearLayout.LayoutParams wrapWrap() {
+        return new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 
-    private static LinearLayout.LayoutParams weightWrap(float weight) {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, weight);
-        params.leftMargin = 4;
-        params.rightMargin = 4;
+    private LinearLayout.LayoutParams match(int height) {
+        return new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height);
+    }
+
+    private LinearLayout.LayoutParams fixed(int width, int height) {
+        return new LinearLayout.LayoutParams(width, height);
+    }
+
+    private LinearLayout.LayoutParams weightWrap(float weight) {
+        return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
+    }
+
+    private LinearLayout.LayoutParams weightMatch(float weight) {
+        return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, weight);
+    }
+
+    private LinearLayout.LayoutParams wrapWrapWithEnd(int endDp) {
+        LinearLayout.LayoutParams params = wrapWrap();
+        params.rightMargin = dp(endDp);
         return params;
     }
 
-    private interface PositionConsumer { void accept(int position); }
-
-    private static final class SimpleItemSelectedListener
-            implements android.widget.AdapterView.OnItemSelectedListener {
-        private final PositionConsumer consumer;
-        private SimpleItemSelectedListener(PositionConsumer consumer) { this.consumer = consumer; }
-        @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view,
-                                             int position, long id) { consumer.accept(position); }
-        @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
-    }
-
-    private static final class BatterySample {
-        final int level;
-        final long counter;
-        final long full;
-        final long currentNow;
-        final long voltageNow;
-        final int temp;
-        final String status;
-
-        BatterySample(int level, long counter, long full, long currentNow,
-                      long voltageNow, int temp, String status) {
-            this.level = level;
-            this.counter = counter;
-            this.full = full;
-            this.currentNow = currentNow;
-            this.voltageNow = voltageNow;
-            this.temp = temp;
-            this.status = status == null || status.isEmpty() ? "Unknown" : status;
-        }
-
-        static BatterySample read(Context context) {
-            long rawLevel = readLong("/sys/class/power_supply/battery/capacity");
-            int level = rawLevel == Long.MIN_VALUE ? -1 : (int) rawLevel;
-            long counter = readLong("/sys/class/power_supply/battery/charge_counter");
-            long full = readLong("/sys/class/power_supply/battery/charge_full");
-            if (full <= 0) full = readLong("/sys/class/power_supply/battery/charge_full_design");
-            long current = readLong("/sys/class/power_supply/battery/current_now");
-            long voltage = readLong("/sys/class/power_supply/battery/voltage_now");
-            long rawTemp = readLong("/sys/class/power_supply/battery/temp");
-            int temp = rawTemp == Long.MIN_VALUE ? -1 : (int) rawTemp;
-            String status = readText("/sys/class/power_supply/battery/status");
-
-            try {
-                BatteryManager manager = (BatteryManager) context.getSystemService(Context.BATTERY_SERVICE);
-                if (manager != null) {
-                    if (counter <= 0) counter = manager.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
-                    if (level < 0 || level > 100) level = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
-                    if (current == Long.MIN_VALUE || current == 0) {
-                        current = manager.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
-                    }
-                }
-            } catch (Throwable ignored) {}
-
-            try {
-                Intent battery = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-                if (battery != null) {
-                    if (level < 0 || level > 100) {
-                        int rawLevel = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-                        int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
-                        if (rawLevel >= 0 && scale > 0) level = Math.round(rawLevel * 100f / scale);
-                    }
-                    if (temp <= 0) temp = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
-                    if (status == null || status.isEmpty()) {
-                        status = statusName(battery.getIntExtra(BatteryManager.EXTRA_STATUS,
-                                BatteryManager.BATTERY_STATUS_UNKNOWN));
-                    }
-                    if (voltage <= 0) voltage = battery.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) * 1000L;
-                }
-            } catch (Throwable ignored) {}
-
-            return new BatterySample(level, counter, full, current, voltage, temp, status);
-        }
-
-        boolean calculable() {
-            return level >= 0 && level <= 100 && counter > 0 && full > 100_000;
-        }
-
-        double estimateDecimal() {
-            if (level < 0 || level > 100) return Double.NaN;
-            if (!calculable()) return level;
-            double raw = counter * 100.0 / full;
-            if (Double.isNaN(raw) || Double.isInfinite(raw)) return level;
-            return Math.max(0.0, Math.min(100.0, raw));
-        }
-
-        String describe() {
-            StringBuilder sb = new StringBuilder();
-            sb.append("整数=").append(level >= 0 ? level + "%" : "未知");
-            sb.append("，状态=").append(status);
-            if (counter > 0) sb.append("，剩余电量计=").append(counter).append("uAh");
-            if (full > 0) sb.append("，满充估计=").append(full).append("uAh");
-            if (currentNow != Long.MIN_VALUE && currentNow != 0) sb.append("，电流=").append(currentNow).append("uA");
-            if (temp > 0) sb.append("，温度=").append(String.format(Locale.getDefault(), "%.1f℃", temp / 10f));
-            return sb.toString();
-        }
-
-        String explain() {
-            if (calculable()) {
-                return "小数计算链路正常：charge_counter / charge_full 可读。若状态栏仍不是小数，问题在 Hook 命中或目标 TextView 注册。";
-            }
-            if (level >= 0 && level <= 100) {
-                return "只能读到系统整数电量，charge_counter 或 charge_full 不可用。此时 App 能显示整数，Hook 即使命中也缺少高精度输入。";
-            }
-            return "电池基础数据也未读到，请检查系统 BatteryManager 或电池 sysfs 权限。";
-        }
-
-        private static long readLong(String path) {
-            String value = readText(path);
-            if (value == null) return Long.MIN_VALUE;
-            try { return Long.parseLong(value.trim()); } catch (Throwable ignored) { return Long.MIN_VALUE; }
-        }
-
-        private static String readText(String path) {
-            File file = new File(path);
-            if (!file.isFile() || !file.canRead()) return null;
-            try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
-                return reader.readLine();
-            } catch (Throwable ignored) {
-                return null;
-            }
-        }
-
-        private static String statusName(int status) {
-            switch (status) {
-                case BatteryManager.BATTERY_STATUS_CHARGING: return "Charging";
-                case BatteryManager.BATTERY_STATUS_DISCHARGING: return "Discharging";
-                case BatteryManager.BATTERY_STATUS_FULL: return "Full";
-                case BatteryManager.BATTERY_STATUS_NOT_CHARGING: return "Not charging";
-                default: return "Unknown";
-            }
-        }
-    }
-
-    private static final class BatteryPoint {
-        final long time;
-        final float value;
-        BatteryPoint(long time, float value) { this.time = time; this.value = value; }
-    }
-
-    private static final class BatteryChartView extends View {
-        private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path linePath = new Path();
-        private final Path fillPath = new Path();
-        private List<BatteryPoint> points = new ArrayList<>();
-
-        BatteryChartView(Context context) {
-            super(context);
-            grid.setColor(C_LINE);
-            grid.setStrokeWidth(1f);
-            line.setColor(C_GREEN);
-            line.setStyle(Paint.Style.STROKE);
-            line.setStrokeWidth(5f);
-            line.setStrokeCap(Paint.Cap.ROUND);
-            line.setStrokeJoin(Paint.Join.ROUND);
-            fill.setColor(0x3320B66B);
-            fill.setStyle(Paint.Style.FILL);
-            text.setColor(C_MUTED);
-            text.setTextSize(28f);
-        }
-
-        void setPoints(List<BatteryPoint> points) {
-            this.points = new ArrayList<>(points);
-            invalidate();
-        }
-
-        @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            float w = getWidth();
-            float h = getHeight();
-            float left = 8f, right = w - 8f, top = 16f, bottom = h - 26f;
-            canvas.drawLine(left, top, right, top, grid);
-            canvas.drawLine(left, (top + bottom) / 2f, right, (top + bottom) / 2f, grid);
-            canvas.drawLine(left, bottom, right, bottom, grid);
-            if (points.size() < 2) {
-                canvas.drawText("打开应用后开始记录曲线", left + 8f, h / 2f, text);
-                return;
-            }
-            float min = Float.MAX_VALUE;
-            float max = -Float.MAX_VALUE;
-            for (BatteryPoint p : points) {
-                min = Math.min(min, p.value);
-                max = Math.max(max, p.value);
-            }
-            if (Math.abs(max - min) < 0.5f) { max += 0.25f; min -= 0.25f; }
-            linePath.reset();
-            fillPath.reset();
-            for (int i = 0; i < points.size(); i++) {
-                float x = left + (right - left) * i / Math.max(1, points.size() - 1);
-                float y = bottom - (bottom - top) * (points.get(i).value - min) / (max - min);
-                if (i == 0) {
-                    linePath.moveTo(x, y);
-                    fillPath.moveTo(x, bottom);
-                    fillPath.lineTo(x, y);
-                } else {
-                    linePath.lineTo(x, y);
-                    fillPath.lineTo(x, y);
-                }
-                if (i == points.size() - 1) {
-                    fillPath.lineTo(x, bottom);
-                    fillPath.close();
-                }
-            }
-            canvas.drawPath(fillPath, fill);
-            canvas.drawPath(linePath, line);
-            canvas.drawText(String.format(Locale.getDefault(), "%.2f%%", points.get(points.size() - 1).value),
-                    left + 8f, h - 4f, text);
-        }
+    private LinearLayout.LayoutParams matchWrapWithBottom(int bottomDp) {
+        LinearLayout.LayoutParams params = matchWrap();
+        params.bottomMargin = dp(bottomDp);
+        return params;
     }
 }

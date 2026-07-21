@@ -11,6 +11,7 @@ dependencyResolutionManagement {
         google()
         mavenCentral()
         maven("https://api.xposed.info/")
+        maven("https://repository-cdn.liferay.com/nexus/content/repositories/gradle-plugins/")
     }
 }
 rootProject.name = "DecimalBatteryXposed"
