@@ -7,7 +7,7 @@
         android:theme="@style/AppTheme">
 
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="小米/澎湃 OS 状态栏小数电量，支持位数、字体和日志查看" />
+        <meta-data android:name="xposeddescription" android:value="小米/澎湃 OS 状态栏小数电量 v2.1，支持位数、字体、诊断日志与安全熔断" />
         <meta-data android:name="xposedminversion" android:value="93" />
         <meta-data android:name="xposedsharedprefs" android:value="true" />
 

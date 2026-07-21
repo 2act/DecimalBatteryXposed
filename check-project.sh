@@ -20,7 +20,14 @@ done
 grep -qx 'io.github.hypnos.decimalbattery.DecimalBatteryHook' app/src/main/assets/xposed_init
 grep -qx 'com.android.systemui' app/src/main/assets/xposed_scope
 grep -q 'xposedsharedprefs' app/src/main/AndroidManifest.xml
+grep -q 'versionName = "2.1.0"' app/build.gradle.kts
+grep -q 'com.android.systemui.MiuiBatteryMeterView' app/src/main/java/io/github/hypnos/decimalbattery/DecimalBatteryHook.java
+grep -q 'hookSafeTextViewAttachDiscovery' app/src/main/java/io/github/hypnos/decimalbattery/DecimalBatteryHook.java
 grep -q 'branches:' .github/workflows/build.yml
 grep -q '\*dev\*' .github/workflows/build.yml
+grep -q 'tags:' .github/workflows/build.yml
+
+# Ordinary main/private pushes must not be present as build triggers.
+! grep -qE '^\s+- "?(main|private)"?$' .github/workflows/build.yml
 
 echo "Project structure check passed."

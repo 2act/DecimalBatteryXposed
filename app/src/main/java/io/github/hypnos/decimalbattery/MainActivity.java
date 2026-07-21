@@ -1,6 +1,7 @@
 package io.github.hypnos.decimalbattery;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -85,7 +86,7 @@ public final class MainActivity extends Activity {
         scrollView.addView(root, new ScrollView.LayoutParams(-1, -2));
 
         TextView title = new TextView(this);
-        title.setText("小数电量 · LSPosed");
+        title.setText("小数电量 · LSPosed v2.1.0");
         title.setTextSize(24);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title, matchWrap());
@@ -183,7 +184,7 @@ public final class MainActivity extends Activity {
         });
 
         TextView safety = new TextView(this);
-        safety.setText("安全策略：直接 Hook 失败时默认不做任何修改；回调不读文件；连续 3 次异常或慢调用会触发熔断，"
+        safety.setText("安全策略：优先使用小米/AOSP 精确 Hook；低频视图发现只接受明确的电池身份；回调不读文件；连续 3 次异常或慢调用会触发熔断，"
                 + "本次 SystemUI 进程内自动停用模块并保留原始界面。只有直接 Hook 不生效时，才建议尝试兼容回退。");
         safety.setTextSize(14);
         safety.setPadding(0, smallPad, 0, smallPad);
@@ -214,9 +215,15 @@ public final class MainActivity extends Activity {
         buttons.addView(clearButton, weightWrap(1));
         root.addView(buttons, matchWrap());
 
+        Button restartSystemUiButton = new Button(this);
+        restartSystemUiButton.setText("重启 SystemUI 使 Hook 立即重新加载");
+        restartSystemUiButton.setOnClickListener(v -> confirmRestartSystemUi());
+        root.addView(restartSystemUiButton, matchWrap());
+
         logView = new TextView(this);
-        logView.setText("点击“刷新日志”后，将通过 Root 读取 logcat 和常见 LSPosed 日志目录，只筛选 DecimalBattery。\n"
-                + "首次读取可能出现 Magisk 授权弹窗。此操作在后台线程执行，不会阻塞界面。");
+        logView.setText("点击“刷新日志”后会同时检查：SystemUI 进程、模块安装路径、配置文件权限、"
+                + "logcat 与 LSPosed 日志。只保留 DecimalBattery/DBX 模块日志，不显示小米权限扫描噪声。\n"
+                + "首次读取可能出现 Magisk 授权弹窗。此操作在后台线程执行。");
         logView.setTextSize(12);
         logView.setTypeface(Typeface.MONOSPACE);
         logView.setTextIsSelectable(true);
@@ -227,8 +234,9 @@ public final class MainActivity extends Activity {
         root.addView(logView, logParams);
 
         TextView help = new TextView(this);
-        help.setText("使用：在 LSPosed 中仅勾选“系统界面 / com.android.systemui”，然后重启手机。"
-                + "普通显示设置通常会在几秒内重载；若没有变化，请查看上方日志。\n\n"
+        help.setText("使用：在 LSPosed 中启用本模块，并仅勾选用户 0 下的“系统界面 / "
+                + "com.android.systemui”，随后点击上方按钮重启 SystemUI 或重启手机。\n"
+                + "v2.1 已加入小米 MiuiBatteryMeterView 入口、低频视图发现和每两秒主动刷新。\n\n"
                 + "注意：小数是基于 charge_counter 的区间内估算，不是小米公开的原生小数 SOC。" );
         help.setTextSize(14);
         help.setPadding(0, pad, 0, pad);
@@ -252,13 +260,25 @@ public final class MainActivity extends Activity {
     }
 
     private String runRootLogCommand() {
-        String script = "{ "
-                + "logcat -d -v threadtime 2>/dev/null; "
+        String script = "echo '=== DecimalBattery v2.1 diagnostic ==='; "
+                + "date; id; "
+                + "echo '-- package --'; pm path " + ModuleConfig.MODULE_PACKAGE + " 2>&1; "
+                + "echo '-- SystemUI --'; echo pid=$(pidof com.android.systemui); "
+                + "echo '-- preferences --'; "
+                + "for f in "
+                + "/data/user/0/" + ModuleConfig.MODULE_PACKAGE + "/shared_prefs/"
+                + ModuleConfig.PREFS_NAME + ".xml "
+                + "/data/user_de/0/" + ModuleConfig.MODULE_PACKAGE + "/shared_prefs/"
+                + ModuleConfig.PREFS_NAME + ".xml; do "
+                + "[ -e \"$f\" ] || continue; ls -lZ \"$f\" 2>/dev/null; "
+                + "sed -n '1,80p' \"$f\" 2>/dev/null; done; "
+                + "echo '-- DecimalBattery hook logs --'; "
+                + "{ logcat -d -v threadtime 2>/dev/null; "
                 + "for d in /data/adb/lspd/log /data/adb/lspd/log/verbose; do "
                 + "[ -d \"$d\" ] || continue; "
-                + "for f in $(ls -1t \"$d\"/*.log 2>/dev/null | head -n 4); do tail -n 800 \"$f\" 2>/dev/null; done; "
-                + "done; "
-                + "} | grep -i 'DecimalBattery' | tail -n 500";
+                + "for f in $(ls -1t \"$d\"/*.log 2>/dev/null | head -n 6); do "
+                + "tail -n 1200 \"$f\" 2>/dev/null; done; done; } "
+                + "| grep -Ei 'DecimalBattery|\\[DBX' | tail -n 600";
 
         Process process = null;
         try {
@@ -273,7 +293,7 @@ public final class MainActivity extends Activity {
                         new InputStreamReader(runningProcess.getInputStream()))) {
                     String line;
                     while ((line = reader.readLine()) != null) {
-                        if (lines.size() < 500) lines.add(line);
+                        if (lines.size() < 900) lines.add(line);
                     }
                 } catch (Throwable ignored) {
                     // The process may be destroyed after timeout.
@@ -282,7 +302,7 @@ public final class MainActivity extends Activity {
             readerThread.setDaemon(true);
             readerThread.start();
 
-            boolean finished = process.waitFor(8, TimeUnit.SECONDS);
+            boolean finished = process.waitFor(12, TimeUnit.SECONDS);
             if (!finished) {
                 process.destroyForcibly();
                 readerThread.join(500);
@@ -297,7 +317,7 @@ public final class MainActivity extends Activity {
                         + "。请在 Magisk 中允许本应用获取 Root 权限。";
             }
             if (lines.isEmpty()) {
-                return settingsHeader + "\n未找到 SystemUI Hook 日志。";
+                return settingsHeader + "\n诊断命令没有返回内容。";
             }
             return settingsHeader + "\n" + TextUtils.join("\n", lines);
         } catch (Throwable t) {
@@ -306,6 +326,40 @@ public final class MainActivity extends Activity {
         } finally {
             if (process != null) process.destroy();
         }
+    }
+
+    private void confirmRestartSystemUi() {
+        new AlertDialog.Builder(this)
+                .setTitle("重启 SystemUI")
+                .setMessage("状态栏和控制中心会短暂消失并自动恢复。该操作不会重启手机。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("继续", (dialog, which) -> restartSystemUi())
+                .show();
+    }
+
+    private void restartSystemUi() {
+        Toast.makeText(this, "正在重启 SystemUI……", Toast.LENGTH_SHORT).show();
+        executor.execute(() -> {
+            String result;
+            try {
+                Process process = new ProcessBuilder("su", "-c",
+                        "killall com.android.systemui 2>/dev/null || "
+                                + "pkill -f '^com.android.systemui$' 2>/dev/null")
+                        .redirectErrorStream(true)
+                        .start();
+                boolean finished = process.waitFor(6, TimeUnit.SECONDS);
+                if (!finished) {
+                    process.destroyForcibly();
+                    result = "重启命令超时，请直接重启手机";
+                } else {
+                    result = "SystemUI 重启命令已执行，请等待状态栏恢复";
+                }
+            } catch (Throwable t) {
+                result = "执行失败：" + t.getClass().getSimpleName();
+            }
+            String finalResult = result;
+            runOnUiThread(() -> Toast.makeText(this, finalResult, Toast.LENGTH_LONG).show());
+        });
     }
 
     private void copyLogs() {

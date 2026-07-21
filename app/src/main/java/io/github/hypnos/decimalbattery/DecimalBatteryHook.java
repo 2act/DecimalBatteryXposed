@@ -1,20 +1,28 @@
 package io.github.hypnos.decimalbattery;
 
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Typeface;
 import android.os.BatteryManager;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.View;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.util.Iterator;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
@@ -30,31 +38,48 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * LSPosed entry point. All file access and preference reloads run on a daemon worker.
- * Hook callbacks never perform sysfs or preference I/O and are protected by a circuit breaker.
+ * LSPosed entry point for SystemUI.
+ *
+ * Safety rules:
+ * 1. Hook callbacks never read sysfs or preferences.
+ * 2. All I/O runs on a single low-priority daemon worker.
+ * 3. Xiaomi/AOSP direct hooks are tried first.
+ * 4. A low-frequency TextView attach discovery hook provides a strict secondary path.
+ * 5. The high-frequency TextView#setText compatibility hook remains opt-in.
+ * 6. Repeated exceptions or slow callbacks trip a per-process circuit breaker.
  */
 public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static final String TAG = "DecimalBattery";
+    private static final String VERSION = "2.1.0";
+    private static final String LOG_PREFIX = "[DBX " + VERSION + "] ";
     private static final String SYSTEM_UI = "com.android.systemui";
+
     private static final String EXTRA_ORIGINAL_SIZE = TAG + ".originalSize";
     private static final String EXTRA_ORIGINAL_TYPEFACE = TAG + ".originalTypeface";
     private static final String EXTRA_APPLIED_FONT_KEY = TAG + ".appliedFontKey";
+    private static final String EXTRA_WATCHER = TAG + ".watcher";
+    private static final String EXTRA_TARGET_REGISTERED = TAG + ".targetRegistered";
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
     private static final AtomicBoolean RUNTIME_DISABLED = new AtomicBoolean(false);
+    private static final AtomicBoolean WORKER_STARTED = new AtomicBoolean(false);
     private static final AtomicBoolean SENSOR_REFRESH_QUEUED = new AtomicBoolean(false);
     private static final ThreadLocal<Boolean> INTERNAL_SET_TEXT = new ThreadLocal<>();
-    private static final ScheduledExecutorService WORKER = Executors.newSingleThreadScheduledExecutor(
-            new LowPriorityDaemonFactory());
+
+    private static final ScheduledExecutorService WORKER =
+            Executors.newSingleThreadScheduledExecutor(new LowPriorityDaemonFactory());
 
     private static final ConcurrentHashMap<Class<?>, ViewAccessor> VIEW_ACCESSORS =
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, LevelAccessor> LEVEL_ACCESSORS =
             new ConcurrentHashMap<>();
+    private static final Set<String> HOOKED_METHOD_KEYS = ConcurrentHashMap.newKeySet();
+    private static final CopyOnWriteArrayList<TargetRef> TARGETS = new CopyOnWriteArrayList<>();
 
     private static volatile ModuleConfig.RuntimeConfig config = ModuleConfig.RuntimeConfig.defaults();
     private static volatile XSharedPreferences preferences;
     private static volatile SensorSnapshot sensorSnapshot = SensorSnapshot.invalid();
+    private static volatile Context systemUiContext;
 
     private static final Object ESTIMATOR_LOCK = new Object();
     private static int anchorLevel = -1;
@@ -66,31 +91,43 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static final AtomicInteger failureCount = new AtomicInteger(0);
     private static final AtomicInteger slowCount = new AtomicInteger(0);
     private static volatile long failureWindowStart = 0L;
+    private static volatile long slowWindowStart = 0L;
     private static volatile long lastRateLimitedLog = 0L;
     private static volatile long lastDebugLog = 0L;
     private static volatile long lastPreferenceCheck = 0L;
-    private static volatile long slowWindowStart = 0L;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!SYSTEM_UI.equals(lpparam.packageName)) return;
-        // Avoid duplicate hooks in auxiliary SystemUI processes.
         if (lpparam.processName != null && !SYSTEM_UI.equals(lpparam.processName)) return;
         if (!INSTALLED.compareAndSet(false, true)) return;
+
+        persistentInfo("entry loaded; package=" + lpparam.packageName
+                + ", process=" + lpparam.processName);
 
         try {
             initPreferences();
 
-            boolean directHook = hookBatteryMeterView(lpparam.classLoader);
-            boolean fallbackHook = config.fallbackHook && hookTargetedTextViewFallback();
+            boolean directHook = hookBatteryMeterViews(lpparam.classLoader);
+            // This hook runs only when a TextView is attached, so it is safe to keep as a
+            // secondary discovery path even when a Xiaomi/AOSP direct hook was found.
+            boolean attachDiscoveryHook = hookSafeTextViewAttachDiscovery();
 
-            if (!directHook && !fallbackHook) {
-                logError("No compatible hook found. No worker was started and SystemUI is untouched.");
-            } else {
-                startBackgroundRefresh();
-                logInfo("Hooks installed safely. direct=" + directHook
-                        + ", fallback=" + fallbackHook + ", " + config);
+            boolean aggressiveFallback = false;
+            if (config.fallbackHook) {
+                aggressiveFallback = hookTargetedTextViewSetTextFallback();
             }
+
+            if (!directHook && !attachDiscoveryHook && !aggressiveFallback) {
+                logError("No compatible hook could be installed. SystemUI remains untouched.");
+                return;
+            }
+
+            startBackgroundRefresh();
+            persistentInfo("hooks ready; direct=" + directHook
+                    + ", attachDiscovery=" + attachDiscoveryHook
+                    + ", setTextFallback=" + aggressiveFallback
+                    + ", config={" + config + "}");
         } catch (Throwable t) {
             RUNTIME_DISABLED.set(true);
             logThrowable("Initialization failed; runtime disabled without changing SystemUI", t);
@@ -101,14 +138,14 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         try {
             XSharedPreferences p = new XSharedPreferences(
                     ModuleConfig.MODULE_PACKAGE, ModuleConfig.PREFS_NAME);
+            preferences = p;
             if (p.getFile() != null && p.getFile().canRead()) {
-                preferences = p;
                 config = readRuntimeConfig(p);
                 logInfo("Preferences loaded: " + config);
             } else {
-                preferences = p;
                 config = ModuleConfig.RuntimeConfig.defaults();
-                logInfo("Preferences are not readable yet; using safe defaults.");
+                persistentInfo("Preferences not readable at SystemUI start; safe defaults are active."
+                        + " They will be checked again in the background.");
             }
         } catch (Throwable t) {
             preferences = null;
@@ -122,8 +159,10 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         try {
             return new ModuleConfig.RuntimeConfig(
                     p.getBoolean(ModuleConfig.KEY_ENABLED, true),
-                    clamp(p.getInt(ModuleConfig.KEY_DECIMALS, ModuleConfig.DEFAULT_DECIMALS), 0, 3),
-                    clamp(p.getInt(ModuleConfig.KEY_FONT_SCALE, ModuleConfig.DEFAULT_FONT_SCALE), 70, 140),
+                    clamp(p.getInt(ModuleConfig.KEY_DECIMALS,
+                            ModuleConfig.DEFAULT_DECIMALS), 0, 3),
+                    clamp(p.getInt(ModuleConfig.KEY_FONT_SCALE,
+                            ModuleConfig.DEFAULT_FONT_SCALE), 70, 140),
                     normalizeFontStyle(p.getString(ModuleConfig.KEY_FONT_STYLE,
                             ModuleConfig.DEFAULT_FONT_STYLE)),
                     p.getBoolean(ModuleConfig.KEY_SHOW_PERCENT, true),
@@ -136,94 +175,71 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void startBackgroundRefresh() {
-        WORKER.scheduleWithFixedDelay(() -> {
-            try {
-                if (RUNTIME_DISABLED.get()) return;
-                long now = SystemClock.elapsedRealtime();
-                if (now - lastPreferenceCheck >= 10_000) {
-                    lastPreferenceCheck = now;
-                    refreshPreferences();
-                }
-                if (config.enabled) {
-                    refreshSensors(null);
-                    debugSnapshotIfNeeded();
-                }
-            } catch (Throwable t) {
-                logRateLimited("Background refresh failed: " + compactThrowable(t));
-            }
-        }, 0, 2, TimeUnit.SECONDS);
-    }
-
-    private static void refreshPreferences() {
-        XSharedPreferences p = preferences;
-        if (p == null) return;
-        try {
-            if (p.hasFileChanged()) {
-                p.reload();
-                ModuleConfig.RuntimeConfig newConfig = readRuntimeConfig(p);
-                config = newConfig;
-                logInfo("Preferences reloaded: " + newConfig
-                        + ". Fallback-hook changes require a SystemUI restart.");
-            }
-        } catch (Throwable t) {
-            logRateLimited("Preference reload failed: " + compactThrowable(t));
-        }
-    }
-
-    private static void refreshSensors(Context context) {
-        long counter = readLongFile("/sys/class/power_supply/battery/charge_counter");
-        if (counter <= 0 && context != null) {
-            try {
-                BatteryManager bm = (BatteryManager) context.getSystemService(Context.BATTERY_SERVICE);
-                if (bm != null) {
-                    counter = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
-                }
-            } catch (Throwable ignored) {
-                // Keep invalid value; estimator will safely fall back to integer SOC.
-            }
-        }
-        long full = readLongFile("/sys/class/power_supply/battery/charge_full");
-        String status = readTextFile("/sys/class/power_supply/battery/status");
-        sensorSnapshot = new SensorSnapshot(counter, full,
-                status == null ? "Unknown" : status, SystemClock.elapsedRealtime());
-    }
-
-    private static boolean hookBatteryMeterView(ClassLoader loader) {
+    private static boolean hookBatteryMeterViews(ClassLoader loader) {
         String[] candidates = {
+                // Xiaomi / MIUI / HyperOS variants.
+                "com.android.systemui.MiuiBatteryMeterView",
+                "com.android.systemui.battery.MiuiBatteryMeterView",
+                "com.android.systemui.statusbar.views.MiuiBatteryMeterView",
+                "com.miui.systemui.statusbar.views.MiuiBatteryMeterView",
+                // AOSP variants.
                 "com.android.systemui.battery.BatteryMeterView",
                 "com.android.systemui.statusbar.policy.BatteryMeterView",
                 "com.android.systemui.BatteryMeterView"
         };
-        String[] methodNames = {
-                "updatePercentText",
-                "updatePercentView",
-                "onBatteryLevelChanged",
-                "setBatteryLevel"
-        };
 
+        boolean anyClassFound = false;
+        int totalHooks = 0;
         for (String className : candidates) {
             Class<?> clazz = XposedHelpers.findClassIfExists(className, loader);
             if (clazz == null) continue;
+            anyClassFound = true;
+            persistentInfo("candidate class found: " + className);
+            totalHooks += hookBatteryClassHierarchy(clazz);
+        }
 
-            int installedCount = 0;
+        if (!anyClassFound) {
+            persistentInfo("No known BatteryMeterView class found; enabling safe attach discovery.");
+        } else if (totalHooks == 0) {
+            persistentInfo("Known battery class found but no lifecycle/update method was hookable;"
+                    + " enabling safe attach discovery.");
+        }
+        return totalHooks > 0;
+    }
+
+    private static int hookBatteryClassHierarchy(Class<?> startClass) {
+        String[] methodNames = {
+                "updatePercentText",
+                "updatePercentView",
+                "updateBatteryPercent",
+                "updateShowPercent",
+                "onBatteryLevelChanged",
+                "setBatteryLevel",
+                "setPercentShowMode",
+                "onFinishInflate",
+                "onAttachedToWindow"
+        };
+
+        int installedCount = 0;
+        for (Class<?> clazz = startClass;
+             clazz != null && clazz.getName().startsWith("com.android.systemui");
+             clazz = clazz.getSuperclass()) {
             for (String methodName : methodNames) {
+                String key = clazz.getName() + "#" + methodName;
+                if (!HOOKED_METHOD_KEYS.add(key)) continue;
                 try {
                     Set<XC_MethodHook.Unhook> unhooks = XposedBridge.hookAllMethods(
                             clazz, methodName, SAFE_DIRECT_CALLBACK);
-                    if (unhooks != null) installedCount += unhooks.size();
+                    if (unhooks != null && !unhooks.isEmpty()) {
+                        installedCount += unhooks.size();
+                        persistentInfo("hooked " + key + " x" + unhooks.size());
+                    }
                 } catch (Throwable t) {
-                    logRateLimited("Could not hook " + className + "#" + methodName
-                            + ": " + compactThrowable(t));
+                    logRateLimited("Could not hook " + key + ": " + compactThrowable(t));
                 }
             }
-
-            if (installedCount > 0) {
-                logInfo("Directly hooked " + className + " methods=" + installedCount);
-                return true;
-            }
         }
-        return false;
+        return installedCount;
     }
 
     private static final XC_MethodHook SAFE_DIRECT_CALLBACK = new XC_MethodHook() {
@@ -232,7 +248,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             if (RUNTIME_DISABLED.get() || !config.enabled) return;
             long start = SystemClock.elapsedRealtimeNanos();
             try {
-                updateBatteryMeterObject(param.thisObject);
+                updateBatteryMeterObject(param.thisObject, "direct:" + param.method.getName());
             } catch (Throwable t) {
                 recordFailure("Direct hook callback", t);
             } finally {
@@ -241,7 +257,44 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         }
     };
 
-    private static boolean hookTargetedTextViewFallback() {
+    /**
+     * Low-frequency compatibility path: TextView attachment happens far less often than setText.
+     * It only registers views whose resource/ancestor identity is clearly battery-related.
+     */
+    private static boolean hookSafeTextViewAttachDiscovery() {
+        try {
+            Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllMethods(
+                    TextView.class, "onAttachedToWindow", new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (RUNTIME_DISABLED.get() || !config.enabled) return;
+                            long start = SystemClock.elapsedRealtimeNanos();
+                            try {
+                                TextView view = (TextView) param.thisObject;
+                                if (!looksLikeBatteryPercentView(view)) return;
+                                registerTarget(view, null, "safe-attach-discovery");
+                                updateRegisteredTarget(view, null);
+                            } catch (Throwable t) {
+                                recordFailure("Attach discovery callback", t);
+                            } finally {
+                                recordDuration(start);
+                            }
+                        }
+                    });
+            boolean installed = hooks != null && !hooks.isEmpty();
+            if (installed) persistentInfo("Safe TextView attach discovery installed.");
+            return installed;
+        } catch (Throwable t) {
+            logThrowable("Safe attach discovery installation failed", t);
+            return false;
+        }
+    }
+
+    /**
+     * Explicit opt-in fallback. It hooks setText but exits after a few primitive checks and only
+     * modifies views with a verified battery identity. Kept disabled by default.
+     */
+    private static boolean hookTargetedTextViewSetTextFallback() {
         try {
             Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllMethods(
                     TextView.class, "setText", new XC_MethodHook() {
@@ -251,56 +304,103 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                                     || Boolean.TRUE.equals(INTERNAL_SET_TEXT.get())
                                     || param.args.length == 0) return;
 
+                            CharSequence incoming = param.args[0] instanceof CharSequence
+                                    ? (CharSequence) param.args[0] : null;
+                            int level = parsePercentNumber(incoming);
+                            if (level < 0) return;
+
                             long start = SystemClock.elapsedRealtimeNanos();
                             try {
-                                CharSequence incoming = param.args[0] instanceof CharSequence
-                                        ? (CharSequence) param.args[0] : null;
-                                int level = parseIntegerPercent(incoming);
-                                if (level < 0) return;
-
                                 TextView view = (TextView) param.thisObject;
-                                if (!looksLikeBatteryPercentView(view)) return;
-                                param.args[0] = formatDecimal(level);
+                                Object registered = XposedHelpers.getAdditionalInstanceField(
+                                        view, EXTRA_TARGET_REGISTERED);
+                                if (!Boolean.TRUE.equals(registered)
+                                        && !looksLikeBatteryPercentView(view)) return;
+
+                                registerTarget(view, null, "setText-fallback");
+                                int resolvedLevel = resolveLevel(null, view);
+                                if (resolvedLevel < 0) resolvedLevel = level;
+                                param.args[0] = formatDecimal(resolvedLevel);
                                 applyFont(view);
                             } catch (Throwable t) {
-                                recordFailure("Fallback hook callback", t);
+                                recordFailure("setText fallback callback", t);
                             } finally {
                                 recordDuration(start);
                             }
                         }
                     });
             boolean installed = hooks != null && !hooks.isEmpty();
-            if (installed) logInfo("Targeted TextView fallback installed by explicit user setting.");
+            if (installed) persistentInfo("Opt-in TextView#setText fallback installed.");
             return installed;
         } catch (Throwable t) {
-            logThrowable("Fallback installation failed; fallback stays inactive", t);
+            logThrowable("setText fallback installation failed; fallback stays inactive", t);
             return false;
         }
     }
 
-    private static void updateBatteryMeterObject(Object batteryMeterView) {
+    private static void updateBatteryMeterObject(Object batteryMeterView, String source) {
         if (batteryMeterView == null) return;
         TextView percentView = findPercentTextView(batteryMeterView);
         if (percentView == null) return;
+        registerTarget(percentView, batteryMeterView, source);
+        updateRegisteredTarget(percentView, batteryMeterView);
+    }
 
-        // Give the background reader an Android context for BatteryManager fallback.
+    private static void registerTarget(TextView view, Object owner, String source) {
+        if (view == null) return;
+        Context context = view.getContext();
+        if (context != null) {
+            Context appContext = context.getApplicationContext();
+            systemUiContext = appContext != null ? appContext : context;
+        }
+
+        Object existing = XposedHelpers.getAdditionalInstanceField(view, EXTRA_TARGET_REGISTERED);
+        if (!Boolean.TRUE.equals(existing)) {
+            XposedHelpers.setAdditionalInstanceField(view, EXTRA_TARGET_REGISTERED, true);
+            TargetRef target = new TargetRef(view, owner);
+            TARGETS.add(target);
+            installTextWatcher(view, target);
+            persistentInfo("target registered; source=" + source
+                    + ", class=" + view.getClass().getName()
+                    + ", id=" + safeResourceName(view)
+                    + ", totalTargets=" + TARGETS.size());
+        }
+
         SensorSnapshot snapshot = sensorSnapshot;
-        if (!snapshot.isUsable() && snapshot.ageMs() > 2_000
+        if ((!snapshot.isUsable() || snapshot.ageMs() > 5_000)
                 && SENSOR_REFRESH_QUEUED.compareAndSet(false, true)) {
-            Context context = percentView.getContext();
+            Context refreshContext = systemUiContext;
             WORKER.execute(() -> {
                 try {
-                    refreshSensors(context);
+                    refreshSensors(refreshContext);
+                    refreshRegisteredTargets();
                 } finally {
                     SENSOR_REFRESH_QUEUED.set(false);
                 }
             });
         }
+    }
 
-        int level = readLevelFromObject(batteryMeterView, percentView);
-        if (level < 0 || level > 100) return;
-        setDecimalText(percentView, level);
-        applyFont(percentView);
+    private static void installTextWatcher(TextView view, TargetRef target) {
+        Object existingWatcher = XposedHelpers.getAdditionalInstanceField(view, EXTRA_WATCHER);
+        if (existingWatcher instanceof TextWatcher) return;
+
+        WeakReference<TextView> viewReference = new WeakReference<>(view);
+        TextWatcher watcher = new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable editable) {
+                if (RUNTIME_DISABLED.get() || !config.enabled
+                        || Boolean.TRUE.equals(INTERNAL_SET_TEXT.get())) return;
+                TextView targetView = viewReference.get();
+                if (targetView == null) return;
+                target.queueUiRefresh();
+            }
+        };
+        view.addTextChangedListener(watcher);
+        XposedHelpers.setAdditionalInstanceField(view, EXTRA_WATCHER, watcher);
     }
 
     private static TextView findPercentTextView(Object obj) {
@@ -315,22 +415,32 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     private static ViewAccessor buildViewAccessor(Class<?> clazz) {
         String[] preferred = {
-                "mBatteryPercentView", "batteryPercentView", "mPercentView", "percentView"
+                "mBatteryPercentView",
+                "batteryPercentView",
+                "mPercentView",
+                "percentView",
+                "mBatteryPercentText",
+                "mDigitalView",
+                "mBatteryText"
         };
         for (String fieldName : preferred) {
             Field field = findField(clazz, fieldName);
             if (field != null && TextView.class.isAssignableFrom(field.getType())) {
                 field.setAccessible(true);
+                persistentInfo("percent field selected: " + clazz.getName() + "." + fieldName);
                 return new FieldViewAccessor(field);
             }
         }
 
-        for (Class<?> c = clazz; c != null; c = c.getSuperclass()) {
-            for (Field field : c.getDeclaredFields()) {
+        for (Class<?> current = clazz; current != null; current = current.getSuperclass()) {
+            for (Field field : current.getDeclaredFields()) {
                 if (!TextView.class.isAssignableFrom(field.getType())) continue;
                 String name = field.getName().toLowerCase(Locale.ROOT);
-                if (!name.contains("percent") && !name.contains("battery")) continue;
+                if (!name.contains("percent") && !name.contains("battery")
+                        && !name.contains("digital")) continue;
                 field.setAccessible(true);
+                persistentInfo("heuristic percent field selected: "
+                        + current.getName() + "." + field.getName());
                 return new FieldViewAccessor(field);
             }
         }
@@ -338,23 +448,35 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         return ViewAccessor.NONE;
     }
 
-    private static int readLevelFromObject(Object obj, TextView view) {
-        Class<?> clazz = obj.getClass();
-        LevelAccessor accessor = LEVEL_ACCESSORS.get(clazz);
-        if (accessor == null) {
-            accessor = buildLevelAccessor(clazz);
-            LEVEL_ACCESSORS.put(clazz, accessor);
+    private static int resolveLevel(Object owner, TextView view) {
+        if (owner != null) {
+            Class<?> clazz = owner.getClass();
+            LevelAccessor accessor = LEVEL_ACCESSORS.get(clazz);
+            if (accessor == null) {
+                accessor = buildLevelAccessor(clazz);
+                LEVEL_ACCESSORS.put(clazz, accessor);
+            }
+            int level = accessor.get(owner);
+            if (level >= 0 && level <= 100) return level;
         }
-        int level = accessor.get(obj);
-        return level >= 0 ? level : parseIntegerPercent(view.getText());
+
+        int fromText = parsePercentNumber(view == null ? null : view.getText());
+        if (fromText >= 0) return fromText;
+
+        int fromSnapshot = sensorSnapshot.level;
+        return fromSnapshot >= 0 && fromSnapshot <= 100 ? fromSnapshot : -1;
     }
 
     private static LevelAccessor buildLevelAccessor(Class<?> clazz) {
-        String[] fields = {"mLevel", "level", "mBatteryLevel", "batteryLevel"};
+        String[] fields = {
+                "mLevel", "level", "mBatteryLevel", "batteryLevel", "mCurrentLevel"
+        };
         for (String fieldName : fields) {
             Field field = findField(clazz, fieldName);
-            if (field != null && (field.getType() == int.class || field.getType() == Integer.class)) {
+            if (field != null && (field.getType() == int.class
+                    || field.getType() == Integer.class)) {
                 field.setAccessible(true);
+                persistentInfo("level field selected: " + clazz.getName() + "." + fieldName);
                 return new FieldLevelAccessor(field);
             }
         }
@@ -362,9 +484,9 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     }
 
     private static Field findField(Class<?> clazz, String name) {
-        for (Class<?> c = clazz; c != null; c = c.getSuperclass()) {
+        for (Class<?> current = clazz; current != null; current = current.getSuperclass()) {
             try {
-                return c.getDeclaredField(name);
+                return current.getDeclaredField(name);
             } catch (NoSuchFieldException ignored) {
                 // Continue through superclasses.
             }
@@ -373,38 +495,200 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     }
 
     private static boolean looksLikeBatteryPercentView(TextView view) {
+        if (view == null) return false;
+
+        String ownResource = safeResourceName(view).toLowerCase(Locale.ROOT);
+        if (isBatteryPercentIdentity(ownResource)) return true;
+
         try {
-            int id = view.getId();
-            if (id != 0 && id != -1) {
-                String entry = view.getResources().getResourceEntryName(id)
-                        .toLowerCase(Locale.ROOT);
-                if (entry.contains("battery")
-                        && (entry.contains("percent") || entry.contains("percentage"))) {
-                    return true;
-                }
+            CharSequence description = view.getContentDescription();
+            if (containsBatteryWord(description) && parsePercentNumber(description) >= 0) {
+                return true;
             }
         } catch (Throwable ignored) {
-            // Resource names can be stripped on vendor builds.
+            // Safe false path below.
         }
 
         try {
             Object parent = view.getParent();
-            for (int i = 0; i < 4 && parent != null; i++) {
-                String name = parent.getClass().getName().toLowerCase(Locale.ROOT);
-                if (name.contains("batterymeterview")
-                        || (name.contains("battery") && name.contains("meter"))) {
+            for (int i = 0; i < 6 && parent != null; i++) {
+                String className = parent.getClass().getName().toLowerCase(Locale.ROOT);
+                if (className.contains("miuibatterymeterview")
+                        || className.contains("batterymeterview")
+                        || (className.contains("battery") && className.contains("meter"))) {
                     return true;
                 }
-                if (parent instanceof android.view.View) {
-                    parent = ((android.view.View) parent).getParent();
+                if (parent instanceof View) {
+                    View parentView = (View) parent;
+                    String parentResource = safeResourceName(parentView)
+                            .toLowerCase(Locale.ROOT);
+                    if (isBatteryPercentIdentity(parentResource)
+                            || parentResource.equals("battery")
+                            || parentResource.contains("battery_meter")) {
+                        return true;
+                    }
+                    CharSequence description = parentView.getContentDescription();
+                    if (containsBatteryWord(description)) return true;
+                    parent = parentView.getParent();
                 } else {
                     break;
                 }
             }
         } catch (Throwable ignored) {
-            // False is the safe choice.
+            // False is safer than touching an unrelated percentage.
         }
         return false;
+    }
+
+    private static boolean isBatteryPercentIdentity(String value) {
+        if (value == null || value.isEmpty()) return false;
+        boolean battery = value.contains("battery") || value.contains("power");
+        boolean percent = value.contains("percent") || value.contains("percentage")
+                || value.contains("digital") || value.contains("number")
+                || value.contains("level") || value.contains("text");
+        return battery && percent;
+    }
+
+    private static boolean containsBatteryWord(CharSequence value) {
+        if (value == null) return false;
+        String text = value.toString().toLowerCase(Locale.ROOT);
+        return text.contains("battery") || text.contains("电池") || text.contains("电量");
+    }
+
+    private static String safeResourceName(View view) {
+        try {
+            int id = view.getId();
+            if (id == View.NO_ID || id == 0) return "no-id";
+            return view.getResources().getResourceEntryName(id);
+        } catch (Throwable ignored) {
+            return "unknown-id";
+        }
+    }
+
+    private static void startBackgroundRefresh() {
+        if (!WORKER_STARTED.compareAndSet(false, true)) return;
+        WORKER.scheduleWithFixedDelay(() -> {
+            try {
+                if (RUNTIME_DISABLED.get()) return;
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastPreferenceCheck >= 10_000) {
+                    lastPreferenceCheck = now;
+                    refreshPreferences();
+                }
+                if (config.enabled) {
+                    refreshSensors(systemUiContext);
+                    refreshRegisteredTargets();
+                    debugSnapshotIfNeeded();
+                }
+            } catch (Throwable t) {
+                logRateLimited("Background refresh failed: " + compactThrowable(t));
+            }
+        }, 0, 2, TimeUnit.SECONDS);
+    }
+
+    private static void refreshPreferences() {
+        XSharedPreferences p = preferences;
+        if (p == null) return;
+        try {
+            File file = p.getFile();
+            if (file != null && file.canRead() && p.hasFileChanged()) {
+                p.reload();
+                ModuleConfig.RuntimeConfig newConfig = readRuntimeConfig(p);
+                config = newConfig;
+                logInfo("Preferences reloaded: " + newConfig
+                        + ". setText fallback changes require a SystemUI restart.");
+                refreshRegisteredTargets();
+            }
+        } catch (Throwable t) {
+            logRateLimited("Preference reload failed: " + compactThrowable(t));
+        }
+    }
+
+    private static void refreshSensors(Context context) {
+        long counter = readLongFile("/sys/class/power_supply/battery/charge_counter");
+        long full = readLongFile("/sys/class/power_supply/battery/charge_full");
+        if (full <= 0) {
+            full = readLongFile("/sys/class/power_supply/battery/charge_full_design");
+        }
+        int level = (int) readLongFile("/sys/class/power_supply/battery/capacity");
+        String status = readTextFile("/sys/class/power_supply/battery/status");
+
+        Context safeContext = context != null ? context : systemUiContext;
+        if (safeContext != null) {
+            try {
+                BatteryManager manager = (BatteryManager) safeContext.getSystemService(
+                        Context.BATTERY_SERVICE);
+                if (manager != null) {
+                    if (counter <= 0) {
+                        counter = manager.getLongProperty(
+                                BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+                    }
+                    if (level < 0 || level > 100) {
+                        level = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Sticky broadcast below is another safe fallback.
+            }
+
+            if (status == null || status.isEmpty() || level < 0 || level > 100) {
+                try {
+                    Intent battery = safeContext.registerReceiver(null,
+                            new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                    if (battery != null) {
+                        if (level < 0 || level > 100) {
+                            int rawLevel = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                            int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                            if (rawLevel >= 0 && scale > 0) {
+                                level = Math.round(rawLevel * 100f / scale);
+                            }
+                        }
+                        if (status == null || status.isEmpty()) {
+                            int rawStatus = battery.getIntExtra(
+                                    BatteryManager.EXTRA_STATUS,
+                                    BatteryManager.BATTERY_STATUS_UNKNOWN);
+                            status = batteryStatusName(rawStatus);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Invalid values are handled safely by the estimator.
+                }
+            }
+        }
+
+        sensorSnapshot = new SensorSnapshot(counter, full, level,
+                status == null ? "Unknown" : status,
+                SystemClock.elapsedRealtime());
+    }
+
+    private static String batteryStatusName(int status) {
+        switch (status) {
+            case BatteryManager.BATTERY_STATUS_CHARGING: return "Charging";
+            case BatteryManager.BATTERY_STATUS_DISCHARGING: return "Discharging";
+            case BatteryManager.BATTERY_STATUS_FULL: return "Full";
+            case BatteryManager.BATTERY_STATUS_NOT_CHARGING: return "Not charging";
+            default: return "Unknown";
+        }
+    }
+
+    private static void refreshRegisteredTargets() {
+        Iterator<TargetRef> iterator = TARGETS.iterator();
+        while (iterator.hasNext()) {
+            TargetRef target = iterator.next();
+            if (!target.isAlive()) {
+                TARGETS.remove(target);
+                continue;
+            }
+            target.queueUiRefresh();
+        }
+    }
+
+    private static void updateRegisteredTarget(TextView view, Object owner) {
+        if (view == null || RUNTIME_DISABLED.get() || !config.enabled) return;
+        int level = resolveLevel(owner, view);
+        if (level < 0 || level > 100) return;
+        setDecimalText(view, level);
+        applyFont(view);
     }
 
     private static void setDecimalText(TextView view, int level) {
@@ -443,19 +727,20 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                     && !lastStatus.equalsIgnoreCase(status);
             boolean levelChanged = anchorLevel != level;
             boolean counterJump = lastCounter != Long.MIN_VALUE
-                    && Math.abs(counter - lastCounter) > full / 20; // More than 5% at once.
+                    && Math.abs(counter - lastCounter) > full / 20;
 
-            if (levelChanged || directionChanged || counterJump || anchorCounter == Long.MIN_VALUE) {
+            if (levelChanged || directionChanged || counterJump
+                    || anchorCounter == Long.MIN_VALUE) {
                 anchorLevel = level;
                 anchorCounter = counter;
-                lastDisplayed = charging ? level + 0.01 : level + 0.99;
+                lastDisplayed = charging ? level + 0.001 : level + 0.999;
             }
 
             double onePercentCharge = full / 100.0;
             double deltaPercent = (counter - anchorCounter) / onePercentCharge;
             double estimated = charging
-                    ? level + 0.01 + Math.max(0.0, deltaPercent)
-                    : level + 0.99 + Math.min(0.0, deltaPercent);
+                    ? level + 0.001 + Math.max(0.0, deltaPercent)
+                    : level + 0.999 + Math.min(0.0, deltaPercent);
             estimated = Math.max(level, Math.min(level + 0.999, estimated));
 
             if (lastDisplayed >= 0 && anchorLevel == level) {
@@ -533,21 +818,49 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static int parseIntegerPercent(CharSequence text) {
+    /** Parses 0..100 from "38", "38%", or "38.7%" without regex allocation. */
+    private static int parsePercentNumber(CharSequence text) {
         if (text == null) return -1;
         String value = text.toString().trim();
-        if (!value.matches("^(100|[0-9]{1,2})\\s*%$")) return -1;
-        try {
-            return Integer.parseInt(value.replace("%", "").trim());
-        } catch (NumberFormatException ignored) {
-            return -1;
+        if (value.isEmpty() || value.length() > 8) return -1;
+        int length = value.length();
+        int index = 0;
+        int integer = 0;
+        int digits = 0;
+        while (index < length) {
+            char c = value.charAt(index);
+            if (c >= '0' && c <= '9') {
+                integer = integer * 10 + (c - '0');
+                digits++;
+                if (digits > 3 || integer > 100) return -1;
+                index++;
+                continue;
+            }
+            break;
         }
+        if (digits == 0) return -1;
+        if (index < length && (value.charAt(index) == '.' || value.charAt(index) == ',')) {
+            index++;
+            int decimalDigits = 0;
+            while (index < length) {
+                char c = value.charAt(index);
+                if (c < '0' || c > '9') break;
+                decimalDigits++;
+                if (decimalDigits > 3) return -1;
+                index++;
+            }
+            if (decimalDigits == 0) return -1;
+        }
+        while (index < length && Character.isWhitespace(value.charAt(index))) index++;
+        if (index < length && value.charAt(index) == '%') index++;
+        while (index < length && Character.isWhitespace(value.charAt(index))) index++;
+        return index == length && integer <= 100 ? integer : -1;
     }
 
     private static void recordDuration(long startNanos) {
         long durationMs = TimeUnit.NANOSECONDS.toMillis(
                 SystemClock.elapsedRealtimeNanos() - startNanos);
-        if (durationMs < 20) return;
+        if (durationMs < 50) return;
 
         long now = SystemClock.elapsedRealtime();
         if (now - slowWindowStart > 60_000) {
@@ -555,9 +868,9 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             slowCount.set(0);
         }
         int count = slowCount.incrementAndGet();
-        logRateLimited("Slow hook callback detected: " + durationMs + " ms (" + count + "/3)");
+        logRateLimited("Slow hook callback: " + durationMs + " ms (" + count + "/3)");
         if (count >= 3 && RUNTIME_DISABLED.compareAndSet(false, true)) {
-            logError("Circuit breaker disabled the module for this SystemUI process after repeated slow callbacks.");
+            logError("Circuit breaker disabled the module after repeated slow callbacks.");
         }
     }
 
@@ -568,9 +881,11 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             failureCount.set(0);
         }
         int count = failureCount.incrementAndGet();
-        logRateLimited(location + " failed (" + count + "/3): " + compactThrowable(throwable));
+        logRateLimited(location + " failed (" + count + "/3): "
+                + compactThrowable(throwable));
         if (count >= 3 && RUNTIME_DISABLED.compareAndSet(false, true)) {
-            logError("Circuit breaker disabled the module for this SystemUI process after repeated errors. Original SystemUI behavior continues.");
+            logError("Circuit breaker disabled the module after repeated errors."
+                    + " Original SystemUI behavior continues.");
         }
     }
 
@@ -581,10 +896,12 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         if (now - lastDebugLog < 60_000) return;
         lastDebugLog = now;
         SensorSnapshot snapshot = sensorSnapshot;
-        logInfo("diagnostic: levelAnchor=" + anchorLevel
+        persistentInfo("diagnostic: level=" + snapshot.level
+                + ", anchor=" + anchorLevel
                 + ", counter=" + snapshot.counter
                 + ", full=" + snapshot.full
                 + ", status=" + snapshot.status
+                + ", targets=" + TARGETS.size()
                 + ", runtimeDisabled=" + RUNTIME_DISABLED.get());
     }
 
@@ -610,8 +927,17 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     private static void logInfo(String message) {
         try {
-            // XposedBridge.log is reserved for errors; regular diagnostics stay in logcat.
-            Log.i(TAG, message);
+            Log.i(TAG, LOG_PREFIX + message);
+        } catch (Throwable ignored) {
+            // Logging must never affect SystemUI.
+        }
+    }
+
+    /** Writes a small number of lifecycle milestones to both logcat and LSPosed logs. */
+    private static void persistentInfo(String message) {
+        try {
+            Log.i(TAG, LOG_PREFIX + message);
+            enqueueXposedLog(TAG + " " + LOG_PREFIX + message);
         } catch (Throwable ignored) {
             // Logging must never affect SystemUI.
         }
@@ -619,8 +945,8 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     private static void logError(String message) {
         try {
-            Log.e(TAG, message);
-            XposedBridge.log(TAG + " [ERROR]: " + message);
+            Log.e(TAG, LOG_PREFIX + message);
+            enqueueXposedLog(TAG + " " + LOG_PREFIX + "ERROR: " + message);
         } catch (Throwable ignored) {
             // Logging must never affect SystemUI.
         }
@@ -628,10 +954,25 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     private static void logThrowable(String message, Throwable throwable) {
         try {
-            Log.e(TAG, message, throwable);
-            XposedBridge.log(TAG + " [ERROR]: " + message + ": " + compactThrowable(throwable));
+            Log.e(TAG, LOG_PREFIX + message, throwable);
+            enqueueXposedLog(TAG + " " + LOG_PREFIX + "ERROR: " + message
+                    + ": " + compactThrowable(throwable));
         } catch (Throwable ignored) {
             // Logging must never affect SystemUI.
+        }
+    }
+
+    private static void enqueueXposedLog(String line) {
+        try {
+            WORKER.execute(() -> {
+                try {
+                    XposedBridge.log(line);
+                } catch (Throwable ignored) {
+                    // Persistent logging is best-effort only.
+                }
+            });
+        } catch (Throwable ignored) {
+            // Executor rejection must never affect SystemUI.
         }
     }
 
@@ -713,21 +1054,61 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static final class TargetRef {
+        private final WeakReference<TextView> viewReference;
+        private final WeakReference<Object> ownerReference;
+        private final AtomicBoolean uiRefreshQueued = new AtomicBoolean(false);
+
+        TargetRef(TextView view, Object owner) {
+            this.viewReference = new WeakReference<>(view);
+            this.ownerReference = new WeakReference<>(owner);
+        }
+
+        boolean isAlive() {
+            return viewReference.get() != null;
+        }
+
+        void queueUiRefresh() {
+            if (RUNTIME_DISABLED.get() || !config.enabled
+                    || !uiRefreshQueued.compareAndSet(false, true)) return;
+            TextView view = viewReference.get();
+            if (view == null) {
+                uiRefreshQueued.set(false);
+                return;
+            }
+            boolean posted = view.post(() -> {
+                try {
+                    if (!RUNTIME_DISABLED.get() && config.enabled) {
+                        updateRegisteredTarget(viewReference.get(), ownerReference.get());
+                    }
+                } catch (Throwable t) {
+                    recordFailure("Posted target refresh", t);
+                } finally {
+                    uiRefreshQueued.set(false);
+                }
+            });
+            if (!posted) uiRefreshQueued.set(false);
+        }
+    }
+
     private static final class SensorSnapshot {
         final long counter;
         final long full;
+        final int level;
         final String status;
         final long elapsedRealtime;
 
-        SensorSnapshot(long counter, long full, String status, long elapsedRealtime) {
+        SensorSnapshot(long counter, long full, int level,
+                       String status, long elapsedRealtime) {
             this.counter = counter;
             this.full = full;
+            this.level = level;
             this.status = status;
             this.elapsedRealtime = elapsedRealtime;
         }
 
         static SensorSnapshot invalid() {
-            return new SensorSnapshot(-1, -1, "Unknown", 0);
+            return new SensorSnapshot(-1, -1, -1, "Unknown", 0);
         }
 
         boolean isUsable() {

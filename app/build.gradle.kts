@@ -10,11 +10,25 @@ android {
         applicationId = "io.github.hypnos.decimalbattery"
         minSdk = 30
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "2.1.0"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            // Public development key for repeatable GitHub Actions test APK upgrades.
+            // Never use this key for a production store release.
+            storeFile = file("dev-debug.keystore")
+            storePassword = "decimalbattery"
+            keyAlias = "decimalbattery-dev"
+            keyPassword = "decimalbattery"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
