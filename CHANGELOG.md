@@ -1,31 +1,22 @@
-# v3.0.1
-
-- 修复应用启动即闪退：兼容厂商对 MODE_WORLD_READABLE 的非标准异常。
-- 自动迁移/修复旧版 SharedPreferences 类型。
-- 增加安全恢复界面和可复制启动堆栈。
-- 移除可能触发厂商 Switch 实现异常的空 tint 调用。
-- 诊断缓存损坏时自动清除，不再拖垮首页。
-
 # Changelog
+
+## 3.1.0
+
+- 修复 HyperOS `PhoneWindow.getInsetsController()` 启动空指针。
+- 为状态栏、显示挖孔和导航栏加入 Insets 安全区。
+- 重写界面文案和顶部布局。
+- 增加应用进程 LSPosed 自检，推荐作用域包含本应用与 SystemUI。
+- 新增 ContentProvider + 显式广播双状态通道。
+- 移除广播接收端不可靠的发送方 UID 硬拦截。
+- 使用 `AndroidAppHelper.currentApplication()` 与 Application 回调多路径获取 SystemUI Context。
+- 增加电池刷新方法安全动态扫描。
+- Xposed API 编译依赖迁移到 Maven Central。
+- Gradle 8.9 下载增加三源回退和超时。
+
+## 3.0.1
+
+- 修复旧设置类型与启动恢复页问题。
 
 ## 3.0.0
 
-- Rebuild the application as a MIUIX-inspired light/dark dashboard.
-- Add explicit SystemUI-to-app heartbeat diagnostics.
-- Add exact Xiaomi HyperOS hook for `MiuiBatteryMeterView#updateAll$1`.
-- Read `mBatteryPercentView` and `mBatteryTextDigitView` directly.
-- Detect `mBatteryPercentMarkView` to prevent duplicated percent signs.
-- Add local root battery probing independent from LSPosed.
-- Add recent two-hour decimal battery curve.
-- Add concise stage-based diagnosis and ring-buffer event history.
-- Keep raw DBX logs as an optional secondary tool.
-- Preserve background I/O, weak targets, circuit breaker and opt-in setText fallback.
-
-## 2.1.0
-
-- Add Xiaomi class candidates and target refresh tracking.
-- Add in-app SystemUI restart and `[DBX 2.1.0]` logs.
-
-## 2.0.0
-
-- Add settings UI, logging, GitHub Actions rules and safety circuit breaker.
+- 增加 MIUIX 风格控制中心、SystemUI 诊断、电量曲线和小米 Hook 适配。

@@ -4,6 +4,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.net.Uri;
+import android.os.Bundle;
 import android.graphics.Typeface;
 import android.os.BatteryManager;
 import android.os.SystemClock;
@@ -33,8 +35,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import de.robv.android.xposed.AndroidAppHelper;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -53,7 +57,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  */
 public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static final String TAG = "DecimalBattery";
-    private static final String VERSION = "3.0.0";
+    private static final String VERSION = "3.1.0";
     private static final String LOG_PREFIX = "[DBX " + VERSION + "] ";
     private static final String SYSTEM_UI = "com.android.systemui";
 
@@ -105,6 +109,10 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        if (ModuleConfig.MODULE_PACKAGE.equals(lpparam.packageName)) {
+            hookModuleSelfCheck(lpparam.classLoader);
+            return;
+        }
         if (!SYSTEM_UI.equals(lpparam.packageName)) return;
         if (lpparam.processName != null && !SYSTEM_UI.equals(lpparam.processName)) return;
         if (!INSTALLED.compareAndSet(false, true)) return;
@@ -116,6 +124,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
         try {
             initPreferences();
+            captureSystemUiContext();
             hookSystemUiContext(lpparam.classLoader);
 
             boolean directHook = hookBatteryMeterViews(lpparam.classLoader);
@@ -146,6 +155,34 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         }
     }
 
+
+    private static void hookModuleSelfCheck(ClassLoader loader) {
+        try {
+            Class<?> activity = XposedHelpers.findClassIfExists(
+                    ModuleConfig.MODULE_PACKAGE + ".MainActivity", loader);
+            if (activity == null) return;
+            XposedBridge.hookAllMethods(activity, "isModuleActiveInAppProcess",
+                    XC_MethodReplacement.returnConstant(true));
+            persistentInfo("module app self-check hook installed");
+        } catch (Throwable t) {
+            logThrowable("Module self-check hook failed", t);
+        }
+    }
+
+    private static Context captureSystemUiContext() {
+        Context existing = systemUiContext;
+        if (existing != null) return existing;
+        try {
+            android.app.Application application = AndroidAppHelper.currentApplication();
+            if (application != null && SYSTEM_UI.equals(application.getPackageName())) {
+                Context app = application.getApplicationContext();
+                systemUiContext = app != null ? app : application;
+            }
+        } catch (Throwable ignored) {
+            // Context hooks and view callbacks provide additional acquisition paths.
+        }
+        return systemUiContext;
+    }
 
     private static void hookSystemUiContext(ClassLoader loader) {
         XC_MethodHook contextCallback = new XC_MethodHook() {
@@ -301,6 +338,42 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                 } catch (Throwable t) {
                     logRateLimited("Could not hook " + key + ": " + compactThrowable(t));
                 }
+            }
+        }
+
+        // HyperOS updates may rename synthetic helpers while keeping descriptive update methods.
+        // Hook only methods declared on the battery view hierarchy and only names clearly related
+        // to battery/percent refresh. Duplicate hooks are prevented by HOOKED_METHOD_KEYS.
+        for (Class<?> clazz = startClass;
+             clazz != null && clazz.getName().startsWith("com.android.systemui");
+             clazz = clazz.getSuperclass()) {
+            try {
+                for (java.lang.reflect.Method method : clazz.getDeclaredMethods()) {
+                    String name = method.getName();
+                    String lower = name.toLowerCase(Locale.ROOT);
+                    boolean candidate = name.startsWith("updateAll")
+                            || (lower.contains("update")
+                                && (lower.contains("battery") || lower.contains("percent")))
+                            || lower.equals("onbatterylevelchanged");
+                    if (!candidate || method.getParameterTypes().length > 4) continue;
+                    String key = clazz.getName() + "#" + name;
+                    if (!HOOKED_METHOD_KEYS.add(key)) continue;
+                    Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllMethods(
+                            clazz, name, SAFE_DIRECT_CALLBACK);
+                    if (hooks != null && !hooks.isEmpty()) {
+                        installedCount += hooks.size();
+                        diagnosticStage = Math.max(diagnosticStage,
+                                StatusContract.STAGE_HOOK_INSTALLED);
+                        if (diagnosticHookMethod.isEmpty()) {
+                            diagnosticHookClass = clazz.getName();
+                            diagnosticHookMethod = name;
+                        }
+                        persistentInfo("dynamically hooked " + key + " x" + hooks.size());
+                    }
+                }
+            } catch (Throwable t) {
+                logRateLimited("Dynamic method scan failed for " + clazz.getName()
+                        + ": " + compactThrowable(t));
             }
         }
         return installedCount;
@@ -672,6 +745,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                     queueHeartbeat(false, "");
                     return;
                 }
+                captureSystemUiContext();
                 long now = SystemClock.elapsedRealtime();
                 if (now - lastPreferenceCheck >= 10_000) {
                     lastPreferenceCheck = now;
@@ -1006,8 +1080,11 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static void queueHeartbeat(boolean force, String event) {
         long now = SystemClock.elapsedRealtime();
         if (!force && now - lastHeartbeatSent < 10_000) return;
-        Context context = systemUiContext;
-        if (context == null) return;
+        Context context = systemUiContext != null ? systemUiContext : captureSystemUiContext();
+        if (context == null) {
+            if (force) logRateLimited("Heartbeat pending: SystemUI context is not ready");
+            return;
+        }
         lastHeartbeatSent = now;
 
         SensorSnapshot snapshot = sensorSnapshot;
@@ -1025,28 +1102,48 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         try {
             WORKER.execute(() -> {
                 try {
-                    Intent intent = new Intent(StatusContract.ACTION_STATUS);
-                    intent.setComponent(new ComponentName(ModuleConfig.MODULE_PACKAGE,
-                            StatusContract.RECEIVER_CLASS));
-                    intent.putExtra(StatusContract.EXTRA_STAGE, stage);
-                    intent.putExtra(StatusContract.EXTRA_EVENT, safeEvent);
-                    intent.putExtra(StatusContract.EXTRA_VERSION, VERSION);
-                    intent.putExtra(StatusContract.EXTRA_PACKAGE, SYSTEM_UI);
-                    intent.putExtra(StatusContract.EXTRA_PROCESS, loadedProcess);
-                    intent.putExtra(StatusContract.EXTRA_HOOK_CLASS, hookClass);
-                    intent.putExtra(StatusContract.EXTRA_HOOK_METHOD, hookMethod);
-                    intent.putExtra(StatusContract.EXTRA_TARGET_COUNT, targets);
-                    intent.putExtra(StatusContract.EXTRA_RUNTIME_DISABLED, disabled);
-                    intent.putExtra(StatusContract.EXTRA_LAST_ERROR, error);
-                    intent.putExtra(StatusContract.EXTRA_LAST_APPLIED, applied);
-                    intent.putExtra(StatusContract.EXTRA_LEVEL, snapshot.level);
-                    intent.putExtra(StatusContract.EXTRA_COUNTER, snapshot.counter);
-                    intent.putExtra(StatusContract.EXTRA_FULL, snapshot.full);
-                    intent.putExtra(StatusContract.EXTRA_STATUS, snapshot.status);
-                    intent.putExtra(StatusContract.EXTRA_ESTIMATED, estimated);
-                    intent.putExtra(StatusContract.EXTRA_SYSFS_READABLE, snapshot.isUsable());
-                    intent.putExtra(StatusContract.EXTRA_TIMESTAMP, System.currentTimeMillis());
-                    context.sendBroadcast(intent);
+                    Bundle data = new Bundle();
+                    data.putInt(StatusContract.EXTRA_STAGE, stage);
+                    data.putString(StatusContract.EXTRA_EVENT, safeEvent);
+                    data.putString(StatusContract.EXTRA_VERSION, VERSION);
+                    data.putString(StatusContract.EXTRA_PACKAGE, SYSTEM_UI);
+                    data.putString(StatusContract.EXTRA_PROCESS, loadedProcess);
+                    data.putString(StatusContract.EXTRA_HOOK_CLASS, hookClass);
+                    data.putString(StatusContract.EXTRA_HOOK_METHOD, hookMethod);
+                    data.putInt(StatusContract.EXTRA_TARGET_COUNT, targets);
+                    data.putBoolean(StatusContract.EXTRA_RUNTIME_DISABLED, disabled);
+                    data.putString(StatusContract.EXTRA_LAST_ERROR, error);
+                    data.putString(StatusContract.EXTRA_LAST_APPLIED, applied);
+                    data.putInt(StatusContract.EXTRA_LEVEL, snapshot.level);
+                    data.putLong(StatusContract.EXTRA_COUNTER, snapshot.counter);
+                    data.putLong(StatusContract.EXTRA_FULL, snapshot.full);
+                    data.putString(StatusContract.EXTRA_STATUS, snapshot.status);
+                    data.putDouble(StatusContract.EXTRA_ESTIMATED, estimated);
+                    data.putBoolean(StatusContract.EXTRA_SYSFS_READABLE, snapshot.isUsable());
+                    data.putLong(StatusContract.EXTRA_TIMESTAMP, System.currentTimeMillis());
+
+                    // Primary channel: an explicit ContentProvider call. It is not affected by
+                    // broadcast sender-UID quirks found on some HyperOS builds.
+                    try {
+                        context.getContentResolver().call(
+                                Uri.parse(StatusContract.STATUS_PROVIDER_URI),
+                                StatusContract.PROVIDER_METHOD_PUBLISH, null, data);
+                    } catch (Throwable providerError) {
+                        logRateLimited("Status provider call failed: "
+                                + compactThrowable(providerError));
+                    }
+
+                    // Secondary channel: explicit package component broadcast.
+                    try {
+                        Intent intent = new Intent(StatusContract.ACTION_STATUS);
+                        intent.setComponent(new ComponentName(ModuleConfig.MODULE_PACKAGE,
+                                StatusContract.RECEIVER_CLASS));
+                        intent.putExtras(data);
+                        context.sendBroadcast(intent);
+                    } catch (Throwable broadcastError) {
+                        logRateLimited("Status broadcast failed: "
+                                + compactThrowable(broadcastError));
+                    }
                 } catch (Throwable t) {
                     logRateLimited("Diagnostic heartbeat failed: " + compactThrowable(t));
                 }

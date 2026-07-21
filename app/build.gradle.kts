@@ -10,8 +10,8 @@ android {
         applicationId = "io.github.hypnos.decimalbattery"
         minSdk = 30
         targetSdk = 35
-        versionCode = 5
-        versionName = "3.0.1"
+        versionCode = 6
+        versionName = "3.1.0"
     }
 
     signingConfigs {
@@ -42,5 +42,5 @@ android {
 }
 
 dependencies {
-    compileOnly("de.robv.android.xposed:api:82")
+    compileOnly("io.github.kyuubiran.ezxhelper:xposed-api-82:3.0.0-preview4")
 }

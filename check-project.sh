@@ -12,6 +12,7 @@ required=(
   "app/src/main/java/io/github/hypnos/decimalbattery/ModuleConfig.java"
   "app/src/main/java/io/github/hypnos/decimalbattery/MainActivity.java"
   "app/src/main/java/io/github/hypnos/decimalbattery/StatusReceiver.java"
+  "app/src/main/java/io/github/hypnos/decimalbattery/StatusProvider.java"
   "app/src/main/java/io/github/hypnos/decimalbattery/DiagnosticStore.java"
   "app/src/main/java/io/github/hypnos/decimalbattery/BatteryCurveView.java"
   "app/src/main/java/io/github/hypnos/decimalbattery/BatteryProbe.java"
@@ -24,8 +25,9 @@ done
 
 grep -qx 'io.github.hypnos.decimalbattery.DecimalBatteryHook' app/src/main/assets/xposed_init
 grep -qx 'com.android.systemui' app/src/main/assets/xposed_scope
+grep -qx 'io.github.hypnos.decimalbattery' app/src/main/assets/xposed_scope
 grep -q 'xposedsharedprefs' app/src/main/AndroidManifest.xml
-grep -q 'versionName = "3.0.1"' app/build.gradle.kts
+grep -q 'versionName = "3.1.0"' app/build.gradle.kts
 grep -q 'com.android.systemui.statusbar.views.MiuiBatteryMeterView' app/src/main/java/io/github/hypnos/decimalbattery/DecimalBatteryHook.java
 grep -q 'updateAll\$1' app/src/main/java/io/github/hypnos/decimalbattery/DecimalBatteryHook.java
 grep -q 'hookSafeTextViewAttachDiscovery' app/src/main/java/io/github/hypnos/decimalbattery/DecimalBatteryHook.java

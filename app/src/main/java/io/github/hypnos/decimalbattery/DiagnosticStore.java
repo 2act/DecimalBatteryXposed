@@ -3,6 +3,7 @@ package io.github.hypnos.decimalbattery;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.Bundle;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -18,6 +19,12 @@ public final class DiagnosticStore {
     private static final int MAX_SAMPLES = 720;
 
     private DiagnosticStore() {}
+
+    public static synchronized void saveStatus(Context context, Bundle extras) {
+        Intent intent = new Intent();
+        intent.putExtras(extras);
+        saveStatus(context, intent);
+    }
 
     public static synchronized void saveStatus(Context context, Intent intent) {
         SharedPreferences p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);

@@ -6,6 +6,9 @@ public final class StatusContract {
             "io.github.hypnos.decimalbattery.action.HOOK_STATUS";
     public static final String RECEIVER_CLASS =
             "io.github.hypnos.decimalbattery.StatusReceiver";
+    public static final String STATUS_PROVIDER_URI =
+            "content://io.github.hypnos.decimalbattery.status";
+    public static final String PROVIDER_METHOD_PUBLISH = "publish";
 
     public static final String EXTRA_STAGE = "stage";
     public static final String EXTRA_EVENT = "event";

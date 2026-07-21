@@ -3,8 +3,6 @@ package io.github.hypnos.decimalbattery;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Build;
-import android.os.Process;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -21,10 +19,8 @@ public final class StatusReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || !StatusContract.ACTION_STATUS.equals(intent.getAction())) return;
-        if (Build.VERSION.SDK_INT >= 34) {
-            int sender = getSentFromUid();
-            if (sender != Process.SYSTEM_UID && sender != Process.myUid()) return;
-        }
+        String sourcePackage = intent.getStringExtra(StatusContract.EXTRA_PACKAGE);
+        if (!"com.android.systemui".equals(sourcePackage)) return;
         PendingResult result = goAsync();
         Context app = context.getApplicationContext();
         EXECUTOR.execute(() -> {

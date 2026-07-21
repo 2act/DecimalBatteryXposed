@@ -2,122 +2,87 @@
 
 面向小米 17 / HyperOS 的轻量 LSPosed 状态栏小数电量模块。
 
-v3.0.1 不再只靠日志猜测是否生效：SystemUI 会向应用发送显式诊断心跳，首页直接显示模块是否被 LSPosed 加载、类与方法是否命中、TextView 是否找到、电池节点是否可读、计算是否有效，以及最终写入的状态栏文字。
+## v3.1.0 修复内容
 
-## v3.0.1 重点修复
+- 修复 HyperOS 上启动时 `PhoneWindow.getInsetsController()` 空指针崩溃。
+- 使用系统栏 Insets 安全区，标题和内容不再顶到状态栏、挖孔或灵动岛区域。
+- 重写界面文案，采用正式、简洁的产品化表述。
+- 增加应用进程 LSPosed 自检，可区分“模块未启用”和“SystemUI 未连接”。
+- SystemUI 状态通过 ContentProvider 与显式广播双通道回传，规避部分 HyperOS 广播发送方 UID 识别异常。
+- 继续精确适配 `com.android.systemui.statusbar.views.MiuiBatteryMeterView#updateAll$1`。
+- 自动扫描 BatteryMeterView 层级中与 battery/percent 更新有关的方法，增强系统更新后的兼容性。
+- GitHub Actions 的 Gradle 下载加入官方双源与腾讯镜像回退，每个源均设置连接和总超时。
+- Xposed 编译 API 改为 Maven Central 依赖，不再依赖不稳定的旧 Xposed Maven 仓库。
 
-- 精确适配 `com.android.systemui.statusbar.views.MiuiBatteryMeterView`。
-- 新增当前 HyperOS 关键刷新方法 `updateAll$1`。
-- 精确读取小米字段：
-  - `mBatteryPercentView`
-  - `mBatteryTextDigitView`
-  - 自动识别 `mBatteryPercentMarkView`，避免出现两个 `%`。
-- 目标作用域仍为 `com.android.systemui`，不需要勾选 PowerKeeper、设置或用户 999。
-- SystemUI → 应用显式心跳，直接确认 LSPosed 作用域是否真正生效。
-- MIUIX 风格控制中心，支持浅色/深色模式。
-- 首页显示 SystemUI 估算值和应用独立 Root 估算值。
-- 最近两小时小数电量曲线，最多保留 720 个采样点。
-- 分阶段诊断：载入、类命中、方法 Hook、视图命中、sysfs、计算、写入。
-- 精简事件记录替代整页 logcat，同时保留最近 200 条 `[DBX]` 原始日志入口。
-- 异常/慢调用熔断，失败时保持原始 SystemUI 行为。
+## LSPosed 作用域
 
-## 安装
-
-1. 在 GitHub Actions 手动构建，或推送到名称包含 `dev` 的分支。
-2. 安装 `DecimalBattery-v3-debug.apk`。
-3. 打开 LSPosed，启用“小数电量”。
-4. 作用域只勾选用户 0 的：
+v3.1.0 推荐同时勾选用户 0 的两个作用域：
 
 ```text
+小数电量
+io.github.hypnos.decimalbattery
+
 系统界面
 com.android.systemui
 ```
 
-5. 打开模块应用，点击“重启系统界面并重新加载 Hook”。
-6. 等待 10 秒，首页应显示“LSPosed 已启用”和明确诊断结论。
+- `io.github.hypnos.decimalbattery`：仅用于应用内确认 LSPosed 是否已启用。
+- `com.android.systemui`：实际修改状态栏电量，必须勾选。
 
-不要把模块安装到小米双开用户 999，也不要给微信、QQ、设置等应用添加作用域。
+无需勾选用户 999、PowerKeeper、设置、微信或其他应用。
 
-## 首页诊断结论
+## 使用步骤
 
-- **未收到 SystemUI 心跳**：模块未在 LSPosed 启用、作用域未勾选 `com.android.systemui`，或 SystemUI 尚未重启。
-- **已载入但未找到类**：当前 ROM 更改了 `MiuiBatteryMeterView` 类名。
-- **找到类但方法未 Hook**：`updateAll$1` 被更名/混淆。
-- **方法 Hook 成功但没有目标视图**：电池布局字段发生变化，可尝试兼容回退 Hook。
-- **视图已找到但计算无效**：SystemUI 无法读取 `charge_counter` / `charge_full`，模块安全回退整数。
-- **运行正常**：显示最后写入文字、目标数量和实时估算值。
+1. 安装 Actions 生成的 `DecimalBattery-v3.1.0-debug.apk`。
+2. 在 LSPosed 中启用模块并勾选上述两个作用域。
+3. 强制停止并重新打开“小数电量”应用，使应用进程自检生效。
+4. 在应用中点击“重启系统界面”。
+5. 等待约 10 秒，查看“模块连接”“小米类与方法”“状态栏文字视图”和“计算链路”。
 
-应用还会独立通过 Root 读取：
+## Hook 适配
+
+主要目标：
 
 ```text
-/sys/class/power_supply/battery/capacity
-/sys/class/power_supply/battery/charge_counter
-/sys/class/power_supply/battery/charge_full
-/sys/class/power_supply/battery/status
+com.android.systemui.statusbar.views.MiuiBatteryMeterView
+updateAll$1
+mBatteryPercentView
+mBatteryTextDigitView
+mBatteryPercentMarkView
 ```
 
-因此即使 LSPosed Hook 没成功，也能分辨“计算链路正常、只是 Hook 没命中”还是“电池节点本身不可读”。
-
-## 设置
-
-- 总开关
-- 0～3 位小数
-- 70%～140% 字体大小
-- 系统、常规、Medium、粗体、等宽字体
-- 显示/隐藏 `%`
-- 兼容回退 Hook（默认关闭，修改后需重启 SystemUI）
-- 详细调试日志
+同时兼容其他常见 Miui/AOSP BatteryMeterView 类名，并对类层级中名称明确关联 battery/percent 更新的方法进行安全扫描。
 
 ## 安全设计
 
-- Hook 回调不读取 sysfs、不读取 SharedPreferences、不执行 Root 命令。
-- sysfs、配置同步和诊断广播均在单一低优先级后台线程执行。
-- 优先精确 Hook `updateAll$1` 和小米字段。
-- `TextView#setText` 全局回退默认关闭。
-- 60 秒内连续 3 次异常或慢回调会触发熔断。
-- 熔断后停止修改 SystemUI，保留系统原始电量显示。
-- 目标视图使用弱引用，不持有 SystemUI 页面。
+- Hook 回调不读 sysfs、不运行 Root 命令、不重载设置。
+- 文件读取、配置同步和状态回传只在低优先级后台线程执行。
+- 精确 Hook 失败时保持系统原始整数电量。
+- 全局 `TextView#setText` 回退默认关闭。
+- 连续异常或慢回调会触发熔断，停止修改 SystemUI。
+- 状态栏目标使用弱引用，避免持有已销毁视图。
 
-## GitHub Actions 触发规则
+## GitHub Actions
 
-普通 `main`、`private` 或其他分支推送不会构建。
+仅以下情况构建：
 
-会触发构建的情况：
+- 手动执行 `Run workflow`；
+- 推送名称包含 `dev` 的分支；
+- 推送 `v*` 或 `build-*` 标签。
 
-- 在 Actions 页面手动执行 `Run workflow`；
-- 推送名称包含 `dev` 的分支，例如 `dev`、`feature-dev`、`dev/ui`；
-- 推送 `v*` 标签，例如 `v3.0.1`；
-- 推送 `build-*` 标签，例如 `build-test-01`。
+普通 `main`、`private` 等分支推送不会构建。
 
-```bash
-git checkout -b dev
-git add .
-git commit -m "DecimalBattery v3.0.1"
-git push -u origin dev
-```
+Gradle 8.9 下载依次尝试：
 
-正式标签：
+1. `downloads.gradle.org`
+2. `services.gradle.org`
+3. 腾讯 Gradle 镜像
 
-```bash
-git tag v3.0.1
-git push origin v3.0.1
-```
-
-标签构建会自动创建 GitHub Release。
-
-## 构建产物
-
-```text
-DecimalBattery-v3-debug.apk
-DecimalBattery-v3-release-unsigned.apk
-SHA256SUMS.txt
-```
-
-Debug APK 使用项目内公开开发密钥签名，便于后续 Actions 构建覆盖升级；不要将该密钥用于应用商店正式发布。
+每个地址都有限时，不会长时间卡在单个失效链接。
 
 ## 说明
 
-小数值是以 Android 整数 SOC 为锚点，并利用 `charge_counter` 在当前 1% 区间内估算，不是小米公开的原生小数 SOC。`charge_counter / charge_full` 的原始比例也会在应用内显示，便于比较和排查。
+显示的小数值以 Android 整数 SOC 为锚点，利用 `charge_counter` 在当前 1% 区间内估算。它不是小米公开的原生小数 SOC。
 
 ## License
 

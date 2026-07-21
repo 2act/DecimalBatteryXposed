@@ -9,6 +9,7 @@ import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
@@ -23,6 +24,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -46,6 +48,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** MIUIX-inspired control center and end-to-end diagnostics dashboard. */
 public final class MainActivity extends Activity {
+    /** Replaced by LSPosed only when this app process is included in the module scope. */
+    public static boolean isModuleActiveInAppProcess() {
+        return false;
+    }
+
     private static final long PROBE_INTERVAL_MS = 10_000L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -130,7 +137,9 @@ public final class MainActivity extends Activity {
         configureWindow();
         preferences = ModuleConfig.openForUi(this);
         ModuleConfig.sanitizeForUi(preferences);
-        setContentView(buildContent());
+        View content = buildContent();
+        setContentView(content);
+        applySystemBarAppearanceAfterAttach();
         updateSettingControls();
     }
 
@@ -182,38 +191,61 @@ public final class MainActivity extends Activity {
         window.setStatusBarColor(backgroundColor);
         window.setNavigationBarColor(backgroundColor);
         if (android.os.Build.VERSION.SDK_INT >= 30) {
-            WindowInsetsController controller = window.getInsetsController();
-            if (controller != null && !dark) {
-                controller.setSystemBarsAppearance(
-                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            try {
+                window.setDecorFitsSystemWindows(false);
+            } catch (Throwable ignored) {
+                // Insets listener below remains the fallback.
             }
-        } else if (!dark) {
+        }
+        // Do not call Window#getInsetsController before the decor view is attached. Some
+        // HyperOS builds return a PhoneWindow whose DecorView is still null at this point.
+        if (android.os.Build.VERSION.SDK_INT < 30 && !dark) {
             window.getDecorView().setSystemUiVisibility(
                     View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                             | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         }
     }
 
+    private void applySystemBarAppearanceAfterAttach() {
+        View decor = getWindow().getDecorView();
+        decor.post(() -> {
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    WindowInsetsController controller = decor.getWindowInsetsController();
+                    if (controller != null) {
+                        int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                        controller.setSystemBarsAppearance(dark ? 0 : mask, mask);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Theme attributes already provide a safe fallback.
+            }
+        });
+    }
+
     private View buildContent() {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setBackgroundColor(backgroundColor);
-        scroll.setClipToPadding(false);
+        scroll.setClipToPadding(true);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        applySystemBarInsets(scroll);
 
         LinearLayout root = vertical();
         int side = dp(18);
-        root.setPadding(side, dp(18), side, dp(40));
+        root.setPadding(side, dp(16), side, dp(36));
         scroll.addView(root, matchWrap());
 
-        TextView title = text("小数电量", 34, primaryTextColor, Typeface.BOLD);
-        root.addView(title, matchWrap());
-        TextView subtitle = text("HyperOS 状态栏增强 · MIUIX 控制中心", 14,
+        LinearLayout header = vertical();
+        header.setPadding(dp(4), dp(8), dp(4), dp(18));
+        TextView title = text("小数电量", 31, primaryTextColor, Typeface.BOLD);
+        header.addView(title, matchWrap());
+        TextView subtitle = text("HyperOS 状态栏小数电量", 13,
                 secondaryTextColor, Typeface.NORMAL);
-        subtitle.setPadding(0, dp(2), 0, dp(20));
-        root.addView(subtitle, matchWrap());
+        subtitle.setPadding(0, dp(3), 0, 0);
+        header.addView(subtitle, matchWrap());
+        root.addView(header, matchWrap());
 
         root.addView(buildHeroCard(), matchWrapWithBottom(14));
         root.addView(buildDiagnosisCard(), matchWrapWithBottom(14));
@@ -221,12 +253,35 @@ public final class MainActivity extends Activity {
         root.addView(buildSettingsCard(), matchWrapWithBottom(14));
         root.addView(buildActionsCard(), matchWrapWithBottom(14));
 
-        TextView footer = text("v3.0.1 · 启动防闪退 · 仅作用于 com.android.systemui",
+        TextView footer = text("v3.1.0 · 作用域 com.android.systemui",
                 12, secondaryTextColor, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
-        footer.setPadding(0, dp(6), 0, dp(8));
+        footer.setPadding(0, dp(8), 0, dp(10));
         root.addView(footer, matchWrap());
         return scroll;
+    }
+
+    private void applySystemBarInsets(View view) {
+        view.setOnApplyWindowInsetsListener((target, insets) -> {
+            try {
+                int top;
+                int bottom;
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout());
+                    top = bars.top;
+                    bottom = bars.bottom;
+                } else {
+                    top = insets.getSystemWindowInsetTop();
+                    bottom = insets.getSystemWindowInsetBottom();
+                }
+                target.setPadding(0, top, 0, bottom);
+            } catch (Throwable ignored) {
+                target.setPadding(0, dp(28), 0, dp(16));
+            }
+            return insets;
+        });
+        view.post(view::requestApplyInsets);
     }
 
     private View buildHeroCard() {
@@ -241,13 +296,15 @@ public final class MainActivity extends Activity {
         // Avoid vendor TextView implementation differences during startup.
         heroValue.setLetterSpacing(0f);
         valueBox.addView(heroValue, matchWrap());
-        heroSource = text("正在建立诊断链路", 13, secondaryTextColor, Typeface.NORMAL);
+        heroSource = text("正在读取电池数据", 13, secondaryTextColor, Typeface.NORMAL);
         valueBox.addView(heroSource, matchWrap());
         top.addView(valueBox, weightWrap(1));
 
-        TextView batteryIcon = text("⚡", 28, Color.WHITE, Typeface.BOLD);
-        batteryIcon.setGravity(Gravity.CENTER);
-        batteryIcon.setBackground(round(accentColor, 22));
+        ImageView batteryIcon = new ImageView(this);
+        batteryIcon.setImageResource(io.github.hypnos.decimalbattery.R.drawable.ic_battery_status);
+        batteryIcon.setImageTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+        batteryIcon.setPadding(dp(15), dp(15), dp(15), dp(15));
+        batteryIcon.setBackground(round(accentColor, 20));
         top.addView(batteryIcon, fixed(dp(58), dp(58)));
         card.addView(top, matchWrap());
 
@@ -262,8 +319,8 @@ public final class MainActivity extends Activity {
 
         LinearLayout chips = horizontal();
         chips.setPadding(0, dp(16), 0, 0);
-        moduleChip = chip("LSPosed 待确认", secondaryTextColor, cardSecondaryColor);
-        hookChip = chip("Hook 待确认", secondaryTextColor, cardSecondaryColor);
+        moduleChip = chip("模块状态待检测", secondaryTextColor, cardSecondaryColor);
+        hookChip = chip("Hook 状态待检测", secondaryTextColor, cardSecondaryColor);
         chips.addView(moduleChip, wrapWrapWithEnd(8));
         chips.addView(hookChip, wrapWrap());
         card.addView(chips, matchWrap());
@@ -272,14 +329,14 @@ public final class MainActivity extends Activity {
 
     private View buildDiagnosisCard() {
         LinearLayout card = card();
-        addSectionHeader(card, "运行诊断", "直接告诉你卡在哪一步");
+        addSectionHeader(card, "运行状态", "模块加载、Hook 与电量计算状态");
 
-        conclusionText = text("等待 SystemUI 心跳…", 15, primaryTextColor, Typeface.BOLD);
+        conclusionText = text("正在检测 SystemUI 模块状态…", 15, primaryTextColor, Typeface.BOLD);
         conclusionText.setPadding(dp(14), dp(12), dp(14), dp(12));
         conclusionText.setBackground(round(cardSecondaryColor, 16));
         card.addView(conclusionText, matchWrapWithBottom(12));
 
-        stageValue = addStatusRow(card, "LSPosed / SystemUI", "未收到心跳");
+        stageValue = addStatusRow(card, "模块连接", "等待检测");
         classValue = addStatusRow(card, "小米类与方法", "等待检测");
         targetValue = addStatusRow(card, "状态栏文字视图", "等待检测");
         calculationValue = addStatusRow(card, "小数计算链路", "正在独立检测");
@@ -289,7 +346,7 @@ public final class MainActivity extends Activity {
 
     private View buildCurveCard() {
         LinearLayout card = card();
-        addSectionHeader(card, "耗电曲线", "SystemUI 与应用本地采样合并显示");
+        addSectionHeader(card, "电量曲线", "最近采样的小数电量变化");
         curveView = new BatteryCurveView(this);
         curveView.setDark(dark);
         card.addView(curveView, match(dp(210)));
@@ -393,9 +450,9 @@ public final class MainActivity extends Activity {
 
     private View buildActionsCard() {
         LinearLayout card = card();
-        addSectionHeader(card, "工具", "安全操作与精简记录");
+        addSectionHeader(card, "维护工具", "重新加载模块与查看诊断信息");
 
-        Button restart = primaryButton("重启系统界面并重新加载 Hook");
+        Button restart = primaryButton("重启系统界面");
         restart.setOnClickListener(v -> restartSystemUi());
         card.addView(restart, match(dp(50)));
 
@@ -411,7 +468,7 @@ public final class MainActivity extends Activity {
         row.addView(events, second);
         card.addView(row, match(dp(48)));
 
-        Button raw = textButton("查看最近 200 条 DBX 原始日志");
+        Button raw = textButton("查看模块日志");
         raw.setOnClickListener(v -> showRawLogs());
         card.addView(raw, match(dp(46)));
         return card;
@@ -426,11 +483,11 @@ public final class MainActivity extends Activity {
 
         if (fresh && !Double.isNaN(snapshot.estimated)) {
             displayValue = snapshot.estimated;
-            source = "SystemUI Hook 实时估算";
+            source = "SystemUI 模块实时计算";
         } else if (localProbe.usable()) {
             displayValue = localEstimator.estimate(localProbe.level, localProbe.counter,
                     localProbe.full, localProbe.status);
-            source = "应用本地独立估算（用于排查）";
+            source = "应用本地计算";
         } else {
             source = "尚无有效电量采样";
         }
@@ -448,29 +505,34 @@ public final class MainActivity extends Activity {
         }
         heroSource.setText(source);
 
+        boolean appProcessHooked = isModuleActiveInAppProcess();
         if (fresh) {
-            styleChip(moduleChip, "LSPosed 已启用", successColor);
+            styleChip(moduleChip, "SystemUI 已连接", successColor);
+        } else if (appProcessHooked) {
+            styleChip(moduleChip, "LSPosed 已启用", warningColor);
         } else {
-            styleChip(moduleChip, "未收到 LSPosed 心跳", errorColor);
+            styleChip(moduleChip, "未检测到 LSPosed", errorColor);
         }
         if (fresh && snapshot.stage >= StatusContract.STAGE_APPLIED
                 && !snapshot.runtimeDisabled) {
-            styleChip(hookChip, "Hook 正常", successColor);
+            styleChip(hookChip, "Hook 已生效", successColor);
         } else if (fresh && snapshot.stage >= StatusContract.STAGE_HOOK_INSTALLED) {
-            styleChip(hookChip, "Hook 已装，等待视图", warningColor);
+            styleChip(hookChip, "Hook 已安装", warningColor);
         } else {
-            styleChip(hookChip, "Hook 未完成", errorColor);
+            styleChip(hookChip, "Hook 未生效", errorColor);
         }
 
         stageValue.setText(fresh
                 ? StatusContract.stageName(snapshot.stage) + " · " + relativeTime(snapshot.timestamp)
-                : "无心跳（模块/作用域/重启三选一未完成）");
+                : (appProcessHooked
+                        ? "应用进程自检通过，等待 SystemUI 状态"
+                        : "应用进程与 SystemUI 均未检测到模块"));
         String classMethod = joinNonEmpty(snapshot.hookClass, snapshot.hookMethod, " # ");
         classValue.setText(classMethod.isEmpty() ? "尚未命中" : classMethod);
         targetValue.setText(snapshot.targetCount > 0
                 ? snapshot.targetCount + " 个目标 · 最近写入 "
                         + emptyAs(snapshot.lastApplied, "等待刷新")
-                : "未找到电量 TextView");
+                : "尚未识别电量文字视图");
 
         String hookCalculation = snapshot.sysfsReadable && !Double.isNaN(snapshot.estimated)
                 ? String.format(Locale.getDefault(), "SystemUI %.3f%%", snapshot.estimated)
@@ -491,7 +553,7 @@ public final class MainActivity extends Activity {
             sensorValue.setText("不可读：" + emptyAs(localProbe.error, "未知原因"));
         }
 
-        conclusionText.setText(buildConclusion(snapshot, fresh));
+        conclusionText.setText(buildConclusion(snapshot, fresh, appProcessHooked));
         int conclusionColor = diagnosisColor(snapshot, fresh);
         conclusionText.setTextColor(conclusionColor);
         conclusionText.setBackground(round(withAlpha(conclusionColor, dark ? 35 : 24), 16));
@@ -500,38 +562,46 @@ public final class MainActivity extends Activity {
         updatePreview();
     }
 
-    private String buildConclusion(DiagnosticStore.Snapshot snapshot, boolean fresh) {
+    private String buildConclusion(DiagnosticStore.Snapshot snapshot, boolean fresh, boolean appProcessHooked) {
         if (!fresh) {
-            if (localProbe.usable()) {
-                return "计算链路正常，但没有 SystemUI 心跳：请在 LSPosed 启用模块、只勾选系统界面 com.android.systemui，然后重启系统界面。";
+            if (appProcessHooked && localProbe.usable()) {
+                return "LSPosed 已在本应用进程中生效，本地电量计算正常；SystemUI 尚未回传状态。请确认作用域同时勾选“小数电量”和“系统界面”，然后重启系统界面。";
             }
-            return "模块心跳和本地电量读取都不可用：先检查 LSPosed 作用域，再授予本应用 Root 读取权限。";
+            if (appProcessHooked) {
+                return "LSPosed 已在本应用进程中生效，但 SystemUI 尚未回传状态。请确认作用域包含 com.android.systemui，并重启系统界面。";
+            }
+            if (localProbe.usable()) {
+                return "本地电量计算正常，但尚未检测到 LSPosed 模块运行。请在作用域中同时勾选本应用和系统界面。";
+            }
+            return "尚未检测到 LSPosed 模块运行，电池节点读取也未成功。请检查模块开关、作用域和 Root 授权。";
         }
         if (snapshot.runtimeDisabled) {
-            return "模块已被安全熔断，SystemUI 保持原状。原因："
-                    + emptyAs(snapshot.lastError, "连续异常或回调过慢");
+            return "模块已进入安全保护状态，SystemUI 保持原始显示。原因："
+                    + emptyAs(snapshot.lastError, "连续异常或回调耗时过长");
         }
         if (snapshot.stage == StatusContract.STAGE_LOADED) {
-            return "LSPosed 已正确加载，但没有找到小米电池类：可能是当前 HyperOS 版本更改了类名。";
+            return "模块已加载到 SystemUI，但尚未识别电池视图类。";
         }
         if (snapshot.stage == StatusContract.STAGE_CLASS_FOUND) {
-            return "已找到电池类，但刷新方法未 Hook：重点检查 updateAll$1 是否被混淆或改名。";
+            return "已识别小米电池视图类，但刷新方法尚未完成 Hook。";
         }
         if (snapshot.stage == StatusContract.STAGE_HOOK_INSTALLED) {
-            return "类和方法 Hook 成功，但还没拿到电量 TextView：尝试展开状态栏或开启兼容回退后重启 SystemUI。";
+            return "刷新方法已完成 Hook，正在等待状态栏电量文字视图创建。";
         }
         if (!snapshot.sysfsReadable || Double.isNaN(snapshot.estimated)) {
-            return "Hook 已命中视图，但 SystemUI 无法读取 charge_counter/charge_full，当前会安全回退整数电量。";
+            return "Hook 已命中状态栏视图，但 SystemUI 无法读取电量计数节点，当前保留系统整数显示。";
         }
         if (snapshot.stage >= StatusContract.STAGE_APPLIED) {
-            return "运行正常：" + emptyAs(snapshot.lastApplied, "小数电量已写入状态栏")
-                    + "，目标 " + snapshot.targetCount + " 个。";
+            return "运行正常：状态栏已写入 "
+                    + emptyAs(snapshot.lastApplied, "小数电量")
+                    + "，已识别 " + snapshot.targetCount + " 个目标视图。";
         }
-        return "诊断链路已建立，等待下一次 SystemUI 电量刷新。";
+        return "模块通信正常，正在等待下一次状态栏电量刷新。";
     }
 
     private int diagnosisColor(DiagnosticStore.Snapshot snapshot, boolean fresh) {
-        if (!fresh || snapshot.runtimeDisabled) return errorColor;
+        if (snapshot.runtimeDisabled) return errorColor;
+        if (!fresh) return isModuleActiveInAppProcess() ? warningColor : errorColor;
         if (snapshot.stage >= StatusContract.STAGE_APPLIED && snapshot.sysfsReadable) {
             return successColor;
         }
@@ -570,7 +640,7 @@ public final class MainActivity extends Activity {
             int code = runRootCommand("pkill -TERM -f com.android.systemui 2>/dev/null "
                     + "|| killall com.android.systemui 2>/dev/null");
             mainHandler.post(() -> Toast.makeText(this,
-                    code == 0 ? "重启命令已执行，请等待心跳恢复"
+                    code == 0 ? "系统界面已重启，正在重新检测模块状态"
                             : "重启失败，请确认 Magisk Root 授权",
                     Toast.LENGTH_LONG).show());
         });
@@ -579,7 +649,7 @@ public final class MainActivity extends Activity {
     private void showEvents() {
         DiagnosticStore.Snapshot snapshot = DiagnosticStore.read(this);
         String events = snapshot.events;
-        if (TextUtils.isEmpty(events)) events = "暂无事件。重启 SystemUI 后会依次记录载入、Hook、视图和写入状态。";
+        if (TextUtils.isEmpty(events)) events = "暂无诊断事件。重启系统界面后将记录模块载入、Hook、视图识别和文字写入状态。";
         String[] lines = events.split("\\n");
         StringBuilder reversed = new StringBuilder();
         DateFormat format = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM);
@@ -602,15 +672,15 @@ public final class MainActivity extends Activity {
     }
 
     private void showRawLogs() {
-        Toast.makeText(this, "正在读取 DBX 日志", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "正在读取模块日志", Toast.LENGTH_SHORT).show();
         executor.execute(() -> {
             String output = runRootOutput("logcat -d -v time -t 3000 2>/dev/null "
                     + "| grep -F '[DBX' | tail -n 200");
             if (TextUtils.isEmpty(output)) {
-                output = "没有找到 [DBX] 日志。优先查看首页诊断卡；无心跳通常代表模块未启用、作用域未勾选或 SystemUI 尚未重启。";
+                output = "未找到模块日志。请先重启系统界面，再返回首页查看模块连接状态。";
             }
             String finalOutput = output;
-            mainHandler.post(() -> showTextDialog("最近 200 条 DBX 日志",
+            mainHandler.post(() -> showTextDialog("模块日志（最近 200 条）",
                     finalOutput, false, null));
         });
     }
@@ -736,7 +806,7 @@ public final class MainActivity extends Activity {
             root.addView(title, new LinearLayout.LayoutParams(-1, -2));
 
             TextView summary = new TextView(this);
-            summary.setText("主界面初始化发生异常，但应用已拦截闪退。先点击“重置界面设置并重开”；若仍异常，再复制下面的崩溃信息。");
+            summary.setText("主界面初始化发生异常，应用已进入安全恢复模式。请先点击“重置界面设置并重开”；若问题仍然存在，再复制下方崩溃信息。");
             summary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
             summary.setTextColor(Color.rgb(80, 80, 86));
             summary.setPadding(0, dp(12), 0, dp(18));
@@ -775,9 +845,11 @@ public final class MainActivity extends Activity {
             trace.setPadding(0, dp(18), 0, dp(30));
 
             ScrollView scroll = new ScrollView(this);
+            applySystemBarInsets(scroll);
             scroll.addView(root, new ScrollView.LayoutParams(-1, -2));
             root.addView(trace, new LinearLayout.LayoutParams(-1, -2));
             setContentView(scroll);
+            applySystemBarAppearanceAfterAttach();
         } catch (Throwable ignored) {
             TextView emergency = new TextView(this);
             emergency.setText("小数电量启动失败\n\n" + details);
