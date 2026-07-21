@@ -1,13 +1,13 @@
 # DecimalBatteryXposed
 
-面向小米 17 / HyperOS 的轻量 LSPosed 状态栏小数电量模块。
+面向小米 / HyperOS 的轻量 LSPosed 状态栏小数电量模块。
 
 ## v3.1.1 修复内容
 
 - 修复 HyperOS 上启动时 `PhoneWindow.getInsetsController()` 空指针崩溃。
 - 使用系统栏 Insets 安全区，标题和内容不再顶到状态栏、挖孔或灵动岛区域。
 - 重写界面文案，采用正式、简洁的产品化表述。
-- 增加应用进程 LSPosed 自检，可区分“模块未启用”和“SystemUI 未连接”。
+- 模块状态以 SystemUI 心跳为准，不再要求把模块 App 自身加入作用域。
 - SystemUI 状态通过 ContentProvider 与显式广播双通道回传，规避部分 HyperOS 广播发送方 UID 识别异常。
 - 继续精确适配 `com.android.systemui.statusbar.views.MiuiBatteryMeterView#updateAll$1`。
 - 自动扫描 BatteryMeterView 层级中与 battery/percent 更新有关的方法，增强系统更新后的兼容性。
@@ -16,28 +16,23 @@
 
 ## LSPosed 作用域
 
-v3.1.1 推荐同时勾选用户 0 的两个作用域：
+v3.1.1 只需要勾选用户 0 的系统界面作用域：
 
 ```text
-小数电量
-io.github.hypnos.decimalbattery
-
 系统界面
 com.android.systemui
 ```
 
-- `io.github.hypnos.decimalbattery`：仅用于应用内确认 LSPosed 是否已启用。
-- `com.android.systemui`：实际修改状态栏电量，必须勾选。
+- `com.android.systemui`：实际修改状态栏电量，必须勾选；应用内模块状态也以 SystemUI 心跳为准。
 
 无需勾选用户 999、PowerKeeper、设置、微信或其他应用。
 
 ## 使用步骤
 
 1. 安装 Actions 生成的 `DecimalBattery-v3.1.1-debug.apk`。
-2. 在 LSPosed 中启用模块并勾选上述两个作用域。
-3. 强制停止并重新打开“小数电量”应用，使应用进程自检生效。
-4. 在应用中点击“重启系统界面”。
-5. 等待约 10 秒，查看“模块连接”“小米类与方法”“状态栏文字视图”和“计算链路”。
+2. 在 LSPosed 中启用模块并勾选上述作用域。
+3. 在应用中点击“重启系统界面”。
+4. 等待约 10 秒，查看“模块连接”“电池类与方法”“状态栏文字视图”和“计算链路”。
 
 ## Hook 适配
 

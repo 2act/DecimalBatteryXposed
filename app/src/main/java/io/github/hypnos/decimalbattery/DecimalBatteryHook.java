@@ -38,7 +38,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import de.robv.android.xposed.AndroidAppHelper;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -109,10 +108,6 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        if (ModuleConfig.MODULE_PACKAGE.equals(lpparam.packageName)) {
-            hookModuleSelfCheck(lpparam.classLoader);
-            return;
-        }
         if (!SYSTEM_UI.equals(lpparam.packageName)) return;
         if (lpparam.processName != null && !SYSTEM_UI.equals(lpparam.processName)) return;
         if (!INSTALLED.compareAndSet(false, true)) return;
@@ -128,10 +123,10 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             hookSystemUiContext(lpparam.classLoader);
 
             boolean directHook = hookBatteryMeterViews(lpparam.classLoader);
-            // Direct hooks are preferred, and TextView discovery stays enabled as a low-frequency safety net.
-            boolean attachDiscoveryHook = hookSafeTextViewAttachDiscovery();
+            // Direct SystemUI battery hooks are the normal path; broad TextView discovery is opt-in only.
+            boolean attachDiscoveryHook = config.fallbackHook && hookSafeTextViewAttachDiscovery();
 
-            boolean aggressiveFallback = hookTargetedTextViewSetTextFallback();
+            boolean aggressiveFallback = config.fallbackHook && hookTargetedTextViewSetTextFallback();
 
             startBackgroundRefresh();
             if (!directHook && !attachDiscoveryHook && !aggressiveFallback) {
@@ -152,18 +147,6 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     }
 
 
-    private static void hookModuleSelfCheck(ClassLoader loader) {
-        try {
-            Class<?> activity = XposedHelpers.findClassIfExists(
-                    ModuleConfig.MODULE_PACKAGE + ".MainActivity", loader);
-            if (activity == null) return;
-            XposedBridge.hookAllMethods(activity, "isModuleActiveInAppProcess",
-                    XC_MethodReplacement.returnConstant(true));
-            persistentInfo("module app self-check hook installed");
-        } catch (Throwable t) {
-            logThrowable("Module self-check hook failed", t);
-        }
-    }
 
     private static Context captureSystemUiContext() {
         Context existing = systemUiContext;
@@ -248,7 +231,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                     normalizeFontStyle(p.getString(ModuleConfig.KEY_FONT_STYLE,
                             ModuleConfig.DEFAULT_FONT_STYLE)),
                     p.getBoolean(ModuleConfig.KEY_SHOW_PERCENT, true),
-                    p.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, true),
+                    p.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, false),
                     p.getBoolean(ModuleConfig.KEY_DEBUG_LOG, false)
             );
         } catch (Throwable t) {
@@ -639,6 +622,12 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     }
 
     private static int resolveLevel(Object owner, TextView view) {
+        SensorSnapshot snapshot = sensorSnapshot;
+        if (snapshot.level >= 0 && snapshot.level <= 100 && snapshot.isUsable()
+                && snapshot.ageMs() <= 15_000) {
+            return snapshot.level;
+        }
+
         if (owner != null) {
             Class<?> clazz = owner.getClass();
             LevelAccessor accessor = LEVEL_ACCESSORS.get(clazz);
@@ -650,11 +639,11 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
             if (level >= 0 && level <= 100) return level;
         }
 
-        int fromText = parsePercentNumber(view == null ? null : view.getText());
-        if (fromText >= 0) return fromText;
+        int fromSnapshot = snapshot.level;
+        if (fromSnapshot >= 0 && fromSnapshot <= 100) return fromSnapshot;
 
-        int fromSnapshot = sensorSnapshot.level;
-        return fromSnapshot >= 0 && fromSnapshot <= 100 ? fromSnapshot : -1;
+        int fromText = parsePercentNumber(view == null ? null : view.getText());
+        return fromText >= 0 ? fromText : -1;
     }
 
     private static LevelAccessor buildLevelAccessor(Class<?> clazz) {

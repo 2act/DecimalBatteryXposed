@@ -48,10 +48,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** MIUIX-inspired control center and end-to-end diagnostics dashboard. */
 public final class MainActivity extends Activity {
-    /** Replaced by LSPosed only when this app process is included in the module scope. */
-    public static boolean isModuleActiveInAppProcess() {
-        return false;
-    }
 
     private static final long PROBE_INTERVAL_MS = 10_000L;
 
@@ -339,7 +335,7 @@ public final class MainActivity extends Activity {
         card.addView(conclusionText, matchWrapWithBottom(12));
 
         stageValue = addStatusRow(card, "模块连接", "等待检测");
-        classValue = addStatusRow(card, "小米类与方法", "等待检测");
+        classValue = addStatusRow(card, "电池类与方法", "等待检测");
         targetValue = addStatusRow(card, "状态栏文字视图", "等待检测");
         calculationValue = addStatusRow(card, "小数计算链路", "正在独立检测");
         sensorValue = addStatusRow(card, "电池传感器", "正在读取");
@@ -433,8 +429,8 @@ public final class MainActivity extends Activity {
         percent.setOnCheckedChangeListener((button, checked) -> saveBoolean(
                 ModuleConfig.KEY_SHOW_PERCENT, checked));
 
-        Switch fallback = addSwitch(card, "兼容回退 Hook", "默认开启；关闭后仅维护已识别视图，需重启 SystemUI",
-                preferences.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, true));
+        Switch fallback = addSwitch(card, "兼容回退 Hook", "异常机型才开启；开启后需重启 SystemUI",
+                preferences.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, false));
         fallback.setOnCheckedChangeListener((button, checked) -> saveBoolean(
                 ModuleConfig.KEY_FALLBACK_HOOK, checked));
 
@@ -508,14 +504,12 @@ public final class MainActivity extends Activity {
         }
         heroSource.setText(source);
 
-        boolean appProcessHooked = isModuleActiveInAppProcess();
         if (fresh) {
             styleChip(moduleChip, "SystemUI 已连接", successColor);
-        } else if (appProcessHooked) {
-            styleChip(moduleChip, "应用进程已 Hook", warningColor);
         } else {
-            styleChip(moduleChip, "未检测到 LSPosed", errorColor);
+            styleChip(moduleChip, "SystemUI 未连接", errorColor);
         }
+
         if (fresh && snapshot.stage >= StatusContract.STAGE_APPLIED
                 && !snapshot.runtimeDisabled) {
             styleChip(hookChip, "Hook 已生效", successColor);
@@ -527,9 +521,7 @@ public final class MainActivity extends Activity {
 
         stageValue.setText(fresh
                 ? StatusContract.stageName(snapshot.stage) + " · " + relativeTime(snapshot.timestamp)
-                : (appProcessHooked
-                        ? "应用进程自检通过，等待 SystemUI 状态"
-                        : "应用进程与 SystemUI 均未检测到模块"));
+                : "未收到 SystemUI 模块心跳");
         String classMethod = joinNonEmpty(snapshot.hookClass, snapshot.hookMethod, " # ");
         classValue.setText(classMethod.isEmpty() ? "尚未命中" : classMethod);
         targetValue.setText(snapshot.targetCount > 0
@@ -559,7 +551,7 @@ public final class MainActivity extends Activity {
             rootValue.setText(rootState);
         }
 
-        conclusionText.setText(buildConclusion(snapshot, fresh, appProcessHooked));
+        conclusionText.setText(buildConclusion(snapshot, fresh));
         int conclusionColor = diagnosisColor(snapshot, fresh);
         conclusionText.setTextColor(conclusionColor);
         conclusionText.setBackground(round(withAlpha(conclusionColor, dark ? 35 : 24), 16));
@@ -568,18 +560,12 @@ public final class MainActivity extends Activity {
         updatePreview();
     }
 
-    private String buildConclusion(DiagnosticStore.Snapshot snapshot, boolean fresh, boolean appProcessHooked) {
+    private String buildConclusion(DiagnosticStore.Snapshot snapshot, boolean fresh) {
         if (!fresh) {
-            if (appProcessHooked && localProbe.usable()) {
-                return "本应用进程本次启动已被 LSPosed Hook，本地电量计算正常；SystemUI 尚未回传状态。请确认作用域同时勾选“小数电量”和“系统界面”，然后重启系统界面。";
-            }
-            if (appProcessHooked) {
-                return "本应用进程本次启动已被 LSPosed Hook，但 SystemUI 尚未回传状态。请确认作用域包含 com.android.systemui，并重启系统界面。";
-            }
             if (localProbe.usable()) {
-                return "本地电量计算正常，但尚未检测到 LSPosed 模块运行。请在作用域中同时勾选本应用和系统界面。";
+                return "本地电量计算正常，但未收到 SystemUI 模块心跳。请确认 LSPosed 已启用模块、作用域已勾选 com.android.systemui，然后重启系统界面。";
             }
-            return "尚未检测到 LSPosed 模块运行，电池节点读取也未成功。请检查模块开关、作用域和 Root 授权。";
+            return "未收到 SystemUI 模块心跳，电池节点读取也未成功。请检查 LSPosed 模块开关、com.android.systemui 作用域和 Root 授权。";
         }
         if (snapshot.runtimeDisabled) {
             return "模块已进入安全保护状态，SystemUI 保持原始显示。原因："
@@ -607,7 +593,7 @@ public final class MainActivity extends Activity {
 
     private int diagnosisColor(DiagnosticStore.Snapshot snapshot, boolean fresh) {
         if (snapshot.runtimeDisabled) return errorColor;
-        if (!fresh) return isModuleActiveInAppProcess() ? warningColor : errorColor;
+        if (!fresh) return errorColor;
         if (snapshot.stage >= StatusContract.STAGE_APPLIED && snapshot.sysfsReadable) {
             return successColor;
         }
