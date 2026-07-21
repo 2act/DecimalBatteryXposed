@@ -45,7 +45,7 @@ public final class StatusContract {
     public static String stageName(int stage) {
         switch (stage) {
             case STAGE_LOADED: return "SystemUI 已载入模块";
-            case STAGE_CLASS_FOUND: return "已找到小米电池类";
+            case STAGE_CLASS_FOUND: return "已找到电池视图类";
             case STAGE_HOOK_INSTALLED: return "刷新方法 Hook 已安装";
             case STAGE_TARGET_FOUND: return "已找到电量文字视图";
             case STAGE_APPLIED: return "小数电量已应用";

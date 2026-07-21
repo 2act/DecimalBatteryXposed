@@ -56,7 +56,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  */
 public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static final String TAG = "DecimalBattery";
-    private static final String VERSION = "3.1.1";
+    private static final String VERSION = "3.2.0";
     private static final String LOG_PREFIX = "[DBX " + VERSION + "] ";
     private static final String SYSTEM_UI = "com.android.systemui";
 
@@ -66,6 +66,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static final String EXTRA_WATCHER = TAG + ".watcher";
     private static final String EXTRA_TARGET_REGISTERED = TAG + ".targetRegistered";
     private static final String EXTRA_SEPARATE_PERCENT_MARK = TAG + ".separatePercentMark";
+    private static final String EXTRA_TARGET_INDEX = TAG + ".targetIndex";
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
     private static final AtomicBoolean RUNTIME_DISABLED = new AtomicBoolean(false);
@@ -100,6 +101,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
 
     private static final AtomicInteger failureCount = new AtomicInteger(0);
     private static final AtomicInteger slowCount = new AtomicInteger(0);
+    private static final AtomicInteger TARGET_SEQUENCE = new AtomicInteger(0);
     private static volatile long failureWindowStart = 0L;
     private static volatile long slowWindowStart = 0L;
     private static volatile long lastRateLimitedLog = 0L;
@@ -232,7 +234,9 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                             ModuleConfig.DEFAULT_FONT_STYLE)),
                     p.getBoolean(ModuleConfig.KEY_SHOW_PERCENT, true),
                     p.getBoolean(ModuleConfig.KEY_FALLBACK_HOOK, false),
-                    p.getBoolean(ModuleConfig.KEY_DEBUG_LOG, false)
+                    p.getBoolean(ModuleConfig.KEY_DEBUG_LOG, false),
+                    clamp(p.getInt(ModuleConfig.KEY_DEBUG_TARGET_INDEX, -1), -1, 200),
+                    clamp(p.getInt(ModuleConfig.KEY_DEBUG_TARGET_VALUE, 100), 0, 100)
             );
         } catch (Throwable t) {
             logThrowable("Invalid preferences; using defaults", t);
@@ -497,15 +501,17 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
         Object existing = XposedHelpers.getAdditionalInstanceField(view, EXTRA_TARGET_REGISTERED);
         if (!Boolean.TRUE.equals(existing)) {
             XposedHelpers.setAdditionalInstanceField(view, EXTRA_TARGET_REGISTERED, true);
-            TargetRef target = new TargetRef(view, owner);
+            int targetIndex = TARGET_SEQUENCE.getAndIncrement();
+            XposedHelpers.setAdditionalInstanceField(view, EXTRA_TARGET_INDEX, targetIndex);
+            TargetRef target = new TargetRef(view, owner, targetIndex);
             TARGETS.add(target);
             installTextWatcher(view, target);
             diagnosticStage = Math.max(diagnosticStage, StatusContract.STAGE_TARGET_FOUND);
-            persistentInfo("target registered; source=" + source
+            persistentInfo("target #" + targetIndex + " registered; source=" + source
                     + ", class=" + view.getClass().getName()
                     + ", id=" + safeResourceName(view)
                     + ", totalTargets=" + TARGETS.size());
-            queueHeartbeat(true, "已找到电量文字视图：" + safeResourceName(view));
+            queueHeartbeat(true, "已找到电量文字视图 #" + targetIndex + "：" + safeResourceName(view));
         }
 
         SensorSnapshot snapshot = sensorSnapshot;
@@ -754,7 +760,7 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
                 }
                 captureSystemUiContext();
                 long now = SystemClock.elapsedRealtime();
-                if (now - lastPreferenceCheck >= 10_000) {
+                if (now - lastPreferenceCheck >= 2_000) {
                     lastPreferenceCheck = now;
                     refreshPreferences();
                 }
@@ -880,20 +886,35 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static void setDecimalText(TextView view, int level, Object owner) {
         boolean knownSeparateMark = Boolean.TRUE.equals(
                 XposedHelpers.getAdditionalInstanceField(view, EXTRA_SEPARATE_PERCENT_MARK));
+        ModuleConfig.RuntimeConfig local = config;
+        int targetIndex = targetIndexOf(view);
         boolean appendPercent = config.showPercentSymbol
                 && !knownSeparateMark && !hasVisiblePercentMark(owner);
-        CharSequence text = formatDecimal(level, appendPercent);
+        CharSequence text = targetIndex >= 0 && targetIndex == local.debugTargetIndex
+                ? formatDebugValue(local.debugTargetValue, appendPercent)
+                : formatDecimal(level, appendPercent);
         if (text.toString().contentEquals(view.getText())) return;
         INTERNAL_SET_TEXT.set(true);
         try {
             view.setText(text);
             diagnosticStage = Math.max(diagnosticStage, StatusContract.STAGE_APPLIED);
-            diagnosticLastApplied = text.toString();
+            diagnosticLastApplied = targetIndex >= 0
+                    ? "#" + targetIndex + " " + text : text.toString();
             queueHeartbeat(true, "已应用状态栏文字：" + diagnosticLastApplied);
         } finally {
             INTERNAL_SET_TEXT.remove();
         }
     }
+
+    private static int targetIndexOf(TextView view) {
+        Object value = XposedHelpers.getAdditionalInstanceField(view, EXTRA_TARGET_INDEX);
+        return value instanceof Number ? ((Number) value).intValue() : -1;
+    }
+
+    private static CharSequence formatDebugValue(int value, boolean appendPercent) {
+        return value + (appendPercent ? "%" : "");
+    }
+
 
     private static boolean hasVisiblePercentMark(Object owner) {
         if (owner == null) return false;
@@ -1313,11 +1334,13 @@ public final class DecimalBatteryHook implements IXposedHookLoadPackage {
     private static final class TargetRef {
         private final WeakReference<TextView> viewReference;
         private final WeakReference<Object> ownerReference;
+        private final int targetIndex;
         private final AtomicBoolean uiRefreshQueued = new AtomicBoolean(false);
 
-        TargetRef(TextView view, Object owner) {
+        TargetRef(TextView view, Object owner, int targetIndex) {
             this.viewReference = new WeakReference<>(view);
             this.ownerReference = new WeakReference<>(owner);
+            this.targetIndex = targetIndex;
         }
 
         boolean isAlive() {

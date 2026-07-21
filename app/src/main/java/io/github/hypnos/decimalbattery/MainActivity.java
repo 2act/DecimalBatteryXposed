@@ -251,7 +251,7 @@ public final class MainActivity extends Activity {
         root.addView(buildSettingsCard(), matchWrapWithBottom(14));
         root.addView(buildActionsCard(), matchWrapWithBottom(14));
 
-        TextView footer = text("v3.1.1 · 作用域 com.android.systemui",
+        TextView footer = text("v3.2.0 · 作用域 com.android.systemui",
                 12, secondaryTextColor, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
         footer.setPadding(0, dp(8), 0, dp(10));
@@ -467,6 +467,18 @@ public final class MainActivity extends Activity {
         row.addView(events, second);
         card.addView(row, match(dp(48)));
 
+        LinearLayout debugRow = horizontal();
+        debugRow.setPadding(0, dp(10), 0, 0);
+        Button testTarget = secondaryButton("测试下一个目标 100%");
+        testTarget.setOnClickListener(v -> testNextTarget());
+        Button clearTarget = secondaryButton("关闭目标测试");
+        clearTarget.setOnClickListener(v -> clearTargetTest());
+        debugRow.addView(testTarget, weightMatch(1));
+        LinearLayout.LayoutParams clearParams = weightMatch(1);
+        clearParams.leftMargin = dp(10);
+        debugRow.addView(clearTarget, clearParams);
+        card.addView(debugRow, match(dp(48)));
+
         Button raw = textButton("查看模块日志");
         raw.setOnClickListener(v -> showRawLogs());
         card.addView(raw, match(dp(46)));
@@ -523,10 +535,12 @@ public final class MainActivity extends Activity {
                 ? StatusContract.stageName(snapshot.stage) + " · " + relativeTime(snapshot.timestamp)
                 : "未收到 SystemUI 模块心跳");
         String classMethod = joinNonEmpty(snapshot.hookClass, snapshot.hookMethod, " # ");
+        int debugTarget = preferences.getInt(ModuleConfig.KEY_DEBUG_TARGET_INDEX, -1);
+        String debugSuffix = debugTarget >= 0 ? " · 测试 #" + debugTarget + "=100%" : "";
         classValue.setText(classMethod.isEmpty() ? "尚未命中" : classMethod);
         targetValue.setText(snapshot.targetCount > 0
                 ? snapshot.targetCount + " 个目标 · 最近写入 "
-                        + emptyAs(snapshot.lastApplied, "等待刷新")
+                        + emptyAs(snapshot.lastApplied, "等待刷新") + debugSuffix
                 : "尚未识别电量文字视图");
 
         String hookCalculation = snapshot.sysfsReadable && !Double.isNaN(snapshot.estimated)
@@ -575,7 +589,7 @@ public final class MainActivity extends Activity {
             return "模块已加载到 SystemUI，但尚未识别电池视图类。";
         }
         if (snapshot.stage == StatusContract.STAGE_CLASS_FOUND) {
-            return "已识别小米电池视图类，但刷新方法尚未完成 Hook。";
+            return "已识别电池视图类，但刷新方法尚未完成 Hook。";
         }
         if (snapshot.stage == StatusContract.STAGE_HOOK_INSTALLED) {
             return "刷新方法已完成 Hook，正在等待状态栏电量文字视图创建。";
@@ -651,6 +665,34 @@ public final class MainActivity extends Activity {
         } finally {
             if (process != null) process.destroy();
         }
+    }
+
+
+    private void testNextTarget() {
+        DiagnosticStore.Snapshot snapshot = DiagnosticStore.read(this);
+        int count = Math.max(0, snapshot.targetCount);
+        if (count <= 0 || !snapshot.heartbeatFresh(System.currentTimeMillis())) {
+            Toast.makeText(this, "还没有可测试目标，请先重启 SystemUI 并等待 Hook 命中",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        int current = preferences.getInt(ModuleConfig.KEY_DEBUG_TARGET_INDEX, -1);
+        int next = (current + 1) % count;
+        preferences.edit()
+                .putInt(ModuleConfig.KEY_DEBUG_TARGET_INDEX, next)
+                .putInt(ModuleConfig.KEY_DEBUG_TARGET_VALUE, 100)
+                .apply();
+        Toast.makeText(this, "正在测试目标 #" + next + " = 100%，请观察状态栏",
+                Toast.LENGTH_LONG).show();
+    }
+
+    private void clearTargetTest() {
+        preferences.edit()
+                .putInt(ModuleConfig.KEY_DEBUG_TARGET_INDEX, -1)
+                .putInt(ModuleConfig.KEY_DEBUG_TARGET_VALUE, 100)
+                .apply();
+        Toast.makeText(this, "已关闭目标测试，SystemUI 将恢复正常小数显示",
+                Toast.LENGTH_LONG).show();
     }
 
 

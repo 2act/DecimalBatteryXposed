@@ -15,6 +15,8 @@ public final class ModuleConfig {
     public static final String KEY_SHOW_PERCENT = "show_percent_symbol";
     public static final String KEY_FALLBACK_HOOK = "fallback_hook";
     public static final String KEY_DEBUG_LOG = "debug_log";
+    public static final String KEY_DEBUG_TARGET_INDEX = "debug_target_index";
+    public static final String KEY_DEBUG_TARGET_VALUE = "debug_target_value";
 
     public static final int DEFAULT_DECIMALS = 1;
     public static final int DEFAULT_FONT_SCALE = 100;
@@ -55,6 +57,8 @@ public final class ModuleConfig {
             putBoolean(editor, all, KEY_SHOW_PERCENT, true);
             putBoolean(editor, all, KEY_FALLBACK_HOOK, false);
             putBoolean(editor, all, KEY_DEBUG_LOG, false);
+            putInt(editor, all, KEY_DEBUG_TARGET_INDEX, -1, -1, 200);
+            putInt(editor, all, KEY_DEBUG_TARGET_VALUE, 100, 0, 100);
             editor.commit();
         } catch (Throwable ignored) {
             try {
@@ -66,6 +70,8 @@ public final class ModuleConfig {
                         .putBoolean(KEY_SHOW_PERCENT, true)
                         .putBoolean(KEY_FALLBACK_HOOK, false)
                         .putBoolean(KEY_DEBUG_LOG, false)
+                        .putInt(KEY_DEBUG_TARGET_INDEX, -1)
+                        .putInt(KEY_DEBUG_TARGET_VALUE, 100)
                         .commit();
             } catch (Throwable ignoredAgain) {
                 // The recovery Activity can still open with in-memory defaults.
@@ -116,7 +122,9 @@ public final class ModuleConfig {
                     normalizeFontStyle(preferences.getString(KEY_FONT_STYLE, DEFAULT_FONT_STYLE)),
                     preferences.getBoolean(KEY_SHOW_PERCENT, true),
                     preferences.getBoolean(KEY_FALLBACK_HOOK, false),
-                    preferences.getBoolean(KEY_DEBUG_LOG, false)
+                    preferences.getBoolean(KEY_DEBUG_LOG, false),
+                    clamp(preferences.getInt(KEY_DEBUG_TARGET_INDEX, -1), -1, 200),
+                    clamp(preferences.getInt(KEY_DEBUG_TARGET_VALUE, 100), 0, 100)
             );
         } catch (Throwable ignored) {
             return RuntimeConfig.defaults();
@@ -149,6 +157,8 @@ public final class ModuleConfig {
         public final boolean showPercentSymbol;
         public final boolean fallbackHook;
         public final boolean debugLog;
+        public final int debugTargetIndex;
+        public final int debugTargetValue;
 
         public RuntimeConfig(boolean enabled,
                              int decimals,
@@ -156,7 +166,9 @@ public final class ModuleConfig {
                              String fontStyle,
                              boolean showPercentSymbol,
                              boolean fallbackHook,
-                             boolean debugLog) {
+                             boolean debugLog,
+                             int debugTargetIndex,
+                             int debugTargetValue) {
             this.enabled = enabled;
             this.decimals = decimals;
             this.fontScalePercent = fontScalePercent;
@@ -164,11 +176,13 @@ public final class ModuleConfig {
             this.showPercentSymbol = showPercentSymbol;
             this.fallbackHook = fallbackHook;
             this.debugLog = debugLog;
+            this.debugTargetIndex = debugTargetIndex;
+            this.debugTargetValue = debugTargetValue;
         }
 
         public static RuntimeConfig defaults() {
             return new RuntimeConfig(true, DEFAULT_DECIMALS, DEFAULT_FONT_SCALE,
-                    DEFAULT_FONT_STYLE, true, false, false);
+                    DEFAULT_FONT_STYLE, true, false, false, -1, 100);
         }
 
         @Override
@@ -179,7 +193,9 @@ public final class ModuleConfig {
                     + ", fontStyle=" + fontStyle
                     + ", percentSymbol=" + showPercentSymbol
                     + ", fallback=" + fallbackHook
-                    + ", debug=" + debugLog;
+                    + ", debug=" + debugLog
+                    + ", debugTarget=" + debugTargetIndex
+                    + ", debugValue=" + debugTargetValue;
         }
     }
 }
